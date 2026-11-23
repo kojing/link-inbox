@@ -1,9 +1,10 @@
 /*!
- * リンク集 for Confluence — 追加用ポップアップ v3.1.0
+ * リンク集 for Confluence — 追加用ポップアップ v4.0.0
  *
  * ブックマークレットから開く「追加だけ」の軽い画面。設定した TARGETS のうち enabled のものすべてに同時追加する。
  * 使い方: このファイルを添付し、link-collector-quick-add.embed.html の内容を追加用ページの HTML マクロに貼る。
- * 本体(link-collector.js)と同じ16分割形式で保存するので、必ず本体と同じバージョンを使うこと。
+ * 本体(link-collector.js)と同じく、まず PC の IndexedDB に保存してから同期用ページへ送る。必ず本体と同じバージョンを使うこと。
+ * 同期用ページは TARGETS の syncPageId → 本体ページの目印(本人が本体を開くと自動で作られる) → 本体ページ自身 の順に決まる。
  */
 (function () {
   'use strict';
@@ -13,36 +14,155 @@
     'デザインシステム・思考法', 'AIツール', 'ゲーム/アニメ', '個人メモ', '映画', '要確認'
   ];
 
-  var VERSION = '3.1.0';
+  var VERSION = '4.0.0';
   // 設定は埋め込みHTML側の window.LINK_COLLECTOR_QUICKADD_CONFIG に書く
   var CONFIG = {
-    TARGETS: [],                         // 追加先 [{ id: 'ページID', label: '表示名', enabled: true }]。enabled のものすべてに同時追加
+    TARGETS: [],                         // 追加先 [{ id: '本体ページID', label: '表示名', enabled: true, syncPageId: '(任意)同期用ページID' }]
     OWNER_USERNAME: '',                  // 本体と同じユーザー名
     PROPERTY_KEY: 'link-collector-data', // 本体と同じキー(変更しない)
+    SHARD_COUNT: 32,                     // 本体と同じ分割数
     ROOT_ID: 'link-quickadd-root'
   };
   var USER_CONFIG = window.LINK_COLLECTOR_QUICKADD_CONFIG || {};
   Object.keys(CONFIG).forEach(function (k) { if (USER_CONFIG[k] !== undefined) CONFIG[k] = USER_CONFIG[k]; });
   window.LinkCollectorQuickAdd = { version: VERSION };
 
-  // BEGIN LC STORE (link-collector.html と link-collector-quick-add.html で同じ内容)
-  // リンク本体を16個のContent Property(<KEY>-00〜-15)に分けて保存する。<KEY>本体はタグと取込状況だけの小さな索引。
-  // 1個あたりは公式ドキュメントの32KBより少し小さい30,000バイト(UTF-8)までに抑える。
-  var LCStore = (function () {
-    var SHARDS = 16, LIMIT = 30000;
-    function size(v) { return new TextEncoder().encode(JSON.stringify(v)).length; }
-    function create(pageId, metaKey, fetchImpl) {
-      var f = fetchImpl || window.fetch.bind(window);
-      var base = '/rest/api/content/' + encodeURIComponent(pageId) + '/property';
-      var st = { meta: {}, shardBytes: [], shardOf: new Map(), snap: new Map(), tagsSnap: null, legacy: null };
-      function key(i) { return metaKey + '-' + (i < 10 ? '0' : '') + i; }
+  // BEGIN LC SYNC (link-collector.js と link-collector-quick-add.js で同じ内容)
+  // 表示は PC の IndexedDB から。Confluence(同期用ページの Content Property)とは差分だけやり取りする。
+  //   同期用ページ  <KEY>        … 索引: 最終同期日時(updatedAt)・各領域の版番号・タグ・iPhone取込の進み具合
+  //                <KEY>-00〜NN … リンク本体(既定32分割・1個30,000バイトまで)
+  // 開いたときは索引だけを読み、updatedAt が PC の記録と同じなら通信はそれで終わり。
+  // 違うときは版番号が上がった領域だけを読む。編集はまず PC に保存(未送信キュー)してから送る。
+  var LCSync = (function () {
+    var LIMIT = 30000, DEFAULT_SHARDS = 32, MAX_SHARDS = 100;
+    var enc = new TextEncoder();
+    function size(v) { return enc.encode(JSON.stringify(v)).length; }
+    function pad(i) { i = +i; return (i < 10 ? '0' : '') + i; }
+    function rid() { return Date.now().toString(36) + Math.random().toString(36).slice(2, 8); }
+    function sleep(ms) { return new Promise(function (r) { setTimeout(r, ms); }); }
+    function byCreated(a, b) { return String(a.createdAt || '').localeCompare(String(b.createdAt || '')); }
+    // first の順を優先し、other にしかないタグを後ろに足す(他のPCで増えたタグを消さない)
+    function mergeTags(first, other) {
+      var out = Array.isArray(first) ? first.slice() : [];
+      (Array.isArray(other) ? other : []).forEach(function (t) { if (out.indexOf(t) < 0) out.push(t); });
+      return out;
+    }
+    async function pool(list, n, fn) {
+      var out = new Array(list.length), next = 0;
+      await Promise.all(Array.from({ length: Math.min(n, list.length) }, async function () {
+        while (next < list.length) { var i = next++; out[i] = await fn(list[i]); }
+      }));
+      return out;
+    }
 
-      async function req(method, path, body) {
-        var res = await f(base + path, {
-          method: method, credentials: 'same-origin', cache: 'no-store',
-          headers: { Accept: 'application/json', 'Content-Type': 'application/json' },
-          body: body ? JSON.stringify(body) : undefined
+    // ---- PC側の保存先 ----
+    var memStores = {};
+    function memCache(name) {
+      var m = memStores[name || 'default'] = memStores[name || 'default'] || new Map();
+      function clone(v) { return v === undefined ? undefined : JSON.parse(JSON.stringify(v)); }
+      return {
+        kind: 'memory',
+        getMany: async function (keys) { var o = {}; keys.forEach(function (k) { o[k] = clone(m.get(k)); }); return o; },
+        putMany: async function (obj) { Object.keys(obj).forEach(function (k) { if (obj[k] === undefined) m.delete(k); else m.set(k, clone(obj[k])); }); },
+        update: async function (k, fn) { var v = fn(clone(m.get(k))); m.set(k, clone(v)); return clone(v); }
+      };
+    }
+    function idbCache(name) {
+      var dbp = null, fallback = null;
+      function db() {
+        if (!dbp) dbp = new Promise(function (res, rej) {
+          var r = indexedDB.open(name || 'link-collector', 1);
+          r.onupgradeneeded = function () { r.result.createObjectStore('kv'); };
+          r.onsuccess = function () { r.result.onversionchange = function () { r.result.close(); dbp = null; }; res(r.result); };
+          r.onerror = function () { rej(r.error); };
+          r.onblocked = function () { rej(new Error('IndexedDB blocked')); };
         });
+        return dbp;
+      }
+      function run(mode, fn) {
+        return db().then(function (d) {
+          return new Promise(function (res, rej) {
+            var t = d.transaction('kv', mode), box = {};
+            t.oncomplete = function () { res(box.v); };
+            t.onerror = t.onabort = function () { rej(t.error || new Error('IndexedDB error')); };
+            fn(t.objectStore('kv'), box);
+          });
+        });
+      }
+      // プライベートウィンドウ等で IndexedDB が使えないときは、そのタブの中だけで覚える(毎回 Confluence から読む)
+      function guard(method, args, go) {
+        if (fallback) return fallback[method].apply(null, args);
+        return go().catch(function (e) {
+          if (typeof console !== "undefined") console.warn('[link-collector] IndexedDB が使えないため一時保存に切り替えます', e);
+          fallback = memCache('idb-fallback:' + (name || ''));
+          return fallback[method].apply(null, args);
+        });
+      }
+      return {
+        kind: 'indexeddb',
+        getMany: function (keys) {
+          return guard('getMany', [keys], function () {
+            return run('readonly', function (s, box) {
+              box.v = {};
+              keys.forEach(function (k) { s.get(k).onsuccess = function (e) { box.v[k] = e.target.result; }; });
+            });
+          });
+        },
+        putMany: function (obj) {
+          return guard('putMany', [obj], function () {
+            return run('readwrite', function (s) {
+              Object.keys(obj).forEach(function (k) { if (obj[k] === undefined) s.delete(k); else s.put(obj[k], k); });
+            });
+          });
+        },
+        // 読んで書くまでを1トランザクションで(本体とポップアップが同時に未送信キューへ足しても消えない)
+        update: function (k, fn) {
+          return guard('update', [k, fn], function () {
+            return run('readwrite', function (s, box) {
+              s.get(k).onsuccess = function (e) { box.v = fn(e.target.result); s.put(box.v, k); };
+            });
+          });
+        }
+      };
+    }
+
+    // 同じPCの別タブ(本体とポップアップ)が同時に送らないように。Web Locks が無い環境ではこのタブの中だけで順番待ち。
+    var localLocks = {};
+    function withLock(name, fn) {
+      if (typeof navigator !== 'undefined' && navigator.locks && navigator.locks.request) return navigator.locks.request(name, fn);
+      var prev = localLocks[name] || Promise.resolve();
+      var p = prev.catch(function () {}).then(fn);
+      localLocks[name] = p.catch(function () {});
+      return p;
+    }
+
+    function create(opts) {
+      var pageId = String(opts.pageId), metaKey = opts.metaKey || 'link-collector-data';
+      var f = opts.fetch || window.fetch.bind(window);
+      var cache = opts.cache || (typeof indexedDB !== 'undefined' ? idbCache() : memCache());
+      var wantShards = Math.max(1, Math.min(MAX_SHARDS, +opts.shards || DEFAULT_SHARDS));
+      var P = 'p' + pageId + ':' + metaKey + ':';
+      var lockName = 'lc-sync:' + pageId + ':' + metaKey;
+      var base = (opts.contextPath || '') + '/rest/api/content/' + encodeURIComponent(pageId) + '/property';
+      var chan = null, listeners = [];
+      if (opts.broadcast !== false && typeof BroadcastChannel !== 'undefined') {
+        chan = new BroadcastChannel(lockName);
+        chan.onmessage = function () { listeners.forEach(function (cb) { try { cb(); } catch (_) {} }); };
+      }
+      function freshState() { return { updatedAt: null, complete: false, versions: {}, bytes: {}, tags: null, shardCount: 0, meta: {}, remoteEmpty: null, lastCheckedAt: null }; }
+      var st = { state: freshState(), shards: {}, outbox: [], where: new Map() };
+      function key(i) { return metaKey + '-' + pad(i); }
+
+      // ---- Confluence ----
+      async function req(method, path, body) {
+        var res;
+        try {
+          res = await f(base + path, {
+            method: method, credentials: 'same-origin', cache: 'no-store',
+            headers: { Accept: 'application/json', 'Content-Type': 'application/json' },
+            body: body ? JSON.stringify(body) : undefined
+          });
+        } catch (e) { var ne = new Error('Confluence に接続できません'); ne.offline = true; throw ne; }
         if (res.status === 404 && method === 'GET') return null;
         if (!res.ok) {
           var t = ''; try { t = await res.text(); } catch (_) {}
@@ -53,174 +173,264 @@
       }
       async function getOne(k) {
         var d = await req('GET', '/' + encodeURIComponent(k));
-        return d ? { value: d.value, version: d.version.number } : { value: null, version: null };
+        return d ? { value: d.value, version: d.version && d.version.number } : { value: null, version: null };
       }
       async function put(k, value, version) {
         if (version == null) return (await req('POST', '', { key: k, value: value })).version.number;
         return (await req('PUT', '/' + encodeURIComponent(k), { key: k, value: value, version: { number: version + 1 } })).version.number;
       }
-      // 最新を読み直してから書く。別ウィンドウ(追加用ポップアップ等)と同時に保存しても上書きで消えないように、409なら読み直して再試行。
+      // 最新を読み直してから書く。他のPCやタブと同時に保存して 409 になったら、読み直して再試行。
       async function mutate(k, fn) {
-        for (var attempt = 0; attempt < 4; attempt++) {
+        for (var attempt = 0; attempt < 6; attempt++) {
           var g = await getOne(k);
           var v = g.value && typeof g.value === 'object' ? g.value : {};
           var r = fn(v) || {};
-          if (r.changed === false) return { result: r, value: v };
-          try { await put(k, v, g.version); return { result: r, value: v }; }
-          catch (e) { if (e.status === 409 || (g.version == null && e.status === 400)) continue; throw e; }
+          if (r.changed === false) return { result: r, value: v, version: g.version };
+          try { return { result: r, value: v, version: await put(k, v, g.version) }; }
+          catch (e) {
+            if (e.status === 409 || (g.version == null && e.status === 400)) { await sleep(80 * attempt + Math.random() * 120); continue; }
+            throw e;
+          }
         }
-        throw new Error('別の保存と競合しました。ページを再読み込みしてください。');
-      }
-      function mutateShard(i, fn) {
-        return mutate(key(i), function (v) { v.items = Array.isArray(v.items) ? v.items : []; return fn(v); })
-          .then(function (out) { st.shardBytes[i] = size(out.value); return out.result; });
-      }
-      function mutateMeta(fn) {
-        return mutate(metaKey, fn).then(function (out) { st.meta = out.value; return out.result; });
+        throw new Error('別の保存と競合しました。少し待ってからもう一度お試しください。');
       }
 
-      async function listAll() {
-        var out = {};
-        for (var start = 0; start < 1000; start += 50) {
-          var d = await req('GET', '?expand=version&limit=50&start=' + start);
-          var rs = (d && d.results) || [];
-          rs.forEach(function (p) { out[p.key] = p; });
-          if (rs.length < 50) break;
-        }
-        return out;
+      // ---- PC側 ----
+      async function loadLocal() {
+        var g = await cache.getMany([P + 'state', P + 'outbox']);
+        st.state = Object.assign(freshState(), g[P + 'state'] || {});
+        st.outbox = Array.isArray(g[P + 'outbox']) ? g[P + 'outbox'] : [];
+        var ids = Object.keys(st.state.versions);
+        var s = ids.length ? await cache.getMany(ids.map(function (i) { return P + 's' + pad(i); })) : {};
+        st.shards = {};
+        ids.forEach(function (i) {
+          var v = s[P + 's' + pad(i)];
+          if (v && Array.isArray(v.items)) st.shards[i] = v.items;
+          else { delete st.state.versions[i]; st.state.complete = false; } // 欠けていたら次の確認で読み直す
+        });
+      }
+      function announce() { if (chan) try { chan.postMessage('changed'); } catch (_) {} }
+      async function saveLocal(ids) {
+        var o = {}; o[P + 'state'] = st.state;
+        (ids || []).forEach(function (i) { o[P + 's' + pad(i)] = { items: st.shards[i] || [] }; });
+        await cache.putMany(o);
+        announce();
       }
 
-      // 新規アイテムを空きの多い領域から順に詰める。入りきらなければ次の領域へ。
+      function view() {
+        var map = new Map(), where = new Map();
+        Object.keys(st.shards).sort(function (a, b) { return a - b; }).forEach(function (i) {
+          st.shards[i].forEach(function (x) { if (x && x.id && !map.has(x.id)) { map.set(x.id, x); where.set(x.id, +i); } });
+        });
+        var meta = st.state.meta || {};
+        // 旧形式(索引に items を直接持っていた)のデータも表示する。書き込みは本人が開いたときに分割へ移す。
+        var legacy = Array.isArray(meta.items) ? meta.items.filter(function (x) { return x && x.id && !map.has(x.id); }) : [];
+        legacy.forEach(function (x) { map.set(x.id, x); });
+        var tags = st.state.tags, pending = 0;
+        st.outbox.forEach(function (o) {
+          if (o.type === 'put') { map.set(o.item.id, o.item); pending++; }
+          else if (o.type === 'del') { map.delete(o.id); pending++; }
+          else if (o.type === 'tags') tags = mergeTags(o.tags, tags);
+        });
+        st.where = where;
+        return {
+          items: Array.from(map.values()).sort(byCreated),
+          tags: tags && tags.length ? tags.slice() : null,
+          pending: pending,
+          hasData: map.size > 0 || !!st.state.updatedAt,
+          updatedAt: st.state.updatedAt,
+          lastCheckedAt: st.state.lastCheckedAt,
+          remoteEmpty: st.state.remoteEmpty,
+          legacyInline: legacy.length
+        };
+      }
+
+      function remoteVersions(m) {
+        if (m.shardVersions && typeof m.shardVersions === 'object') return m.shardVersions;
+        // 旧形式(v3.1以前): 版番号の記録が無いので、16個すべてを確認する
+        var o = {}, n = Math.min(MAX_SHARDS, +m.shards || 16);
+        for (var i = 0; i < n; i++) o[i] = Infinity;
+        return o;
+      }
+      async function fetchShards(ids) {
+        if (!ids.length) return;
+        var got = await pool(ids, 6, function (i) { return getOne(key(i)); });
+        ids.forEach(function (i, n) {
+          var r = got[n], v = r.value && typeof r.value === 'object' ? r.value : { items: [] };
+          st.shards[i] = Array.isArray(v.items) ? v.items : [];
+          st.state.versions[i] = r.version || 0;
+          st.state.bytes[i] = r.value ? size(r.value) : 0;
+        });
+        await saveLocal(ids);
+      }
+      function shardCount() {
+        var m = st.state.meta || {};
+        return Math.min(MAX_SHARDS, Math.max(st.state.shardCount || 0, +m.shardCount || +m.shards || 0, wantShards));
+      }
+
+      async function pullInner(o) {
+        o = o || {};
+        var g = await getOne(metaKey);
+        var m = g.value && typeof g.value === 'object' ? g.value : null;
+        var cur = st.state;
+        cur.lastCheckedAt = new Date().toISOString();
+        if (!m) { cur.meta = {}; cur.remoteEmpty = true; await saveLocal([]); return { changed: false, empty: true, pulled: 0 }; }
+        cur.remoteEmpty = false;
+        var before = JSON.stringify([cur.tags, (cur.meta || {}).items ? cur.meta.items.length : 0]);
+        cur.meta = m;
+        if (!o.full && cur.complete && m.updatedAt && m.updatedAt === cur.updatedAt) { await saveLocal([]); return { changed: false, pulled: 0 }; }
+        if (o.full) { st.shards = {}; cur.versions = {}; cur.bytes = {}; }
+        var rv = remoteVersions(m);
+        var need = Object.keys(rv).filter(function (i) { return !((cur.versions[i] || 0) >= rv[i]); });
+        await fetchShards(need);
+        cur.tags = Array.isArray(m.tags) && m.tags.length ? m.tags : (Array.isArray(m.categories) && m.categories.length ? m.categories : cur.tags);
+        cur.shardCount = Math.max(cur.shardCount || 0, +m.shardCount || +m.shards || 0);
+        cur.updatedAt = m.updatedAt || null; cur.complete = true;
+        await saveLocal([]);
+        var after = JSON.stringify([cur.tags, m.items ? m.items.length : 0]);
+        return { changed: need.length > 0 || before !== after, pulled: need.length };
+      }
+
+      async function writeShard(i, fn) {
+        var out = await mutate(key(i), function (v) { v.items = Array.isArray(v.items) ? v.items : []; return fn(v); });
+        if (out.version != null) {
+          st.shards[i] = out.value.items; st.state.versions[i] = out.version; st.state.bytes[i] = size(out.value);
+          await saveLocal([i]); // 1領域ごとに記録しておく(途中で失敗しても二重登録にならない)
+        }
+        return out.result;
+      }
+      // 空きの多い領域から詰める。入りきらなければ次の領域へ。
       async function place(list) {
-        var pending = list.slice(), tried = new Set();
+        var pending = list.slice(), tried = new Set(), count = shardCount();
         while (pending.length) {
           var pick = -1;
-          for (var i = 0; i < SHARDS; i++) if (!tried.has(i) && (pick < 0 || (st.shardBytes[i] || 0) < (st.shardBytes[pick] || 0))) pick = i;
-          if (pick < 0) throw new Error('保存領域(16個)がいっぱいです。' + pending.length + '件を保存できませんでした。不要なリンクを削除してください。');
+          for (var i = 0; i < count; i++) if (!tried.has(i) && (pick < 0 || (st.state.bytes[i] || 0) < (st.state.bytes[pick] || 0))) pick = i;
+          if (pick < 0) throw new Error('保存領域(' + count + '個)がいっぱいです。' + pending.length + '件を保存できませんでした。不要なリンクを削除してください。');
           tried.add(pick);
           var batch = pending;
-          var r = await mutateShard(pick, function (v) {
-            var rest = [], placed = [];
+          var r = await writeShard(pick, function (v) {
+            var rest = [], placed = 0, bytes = size(v);
             batch.forEach(function (x) {
-              v.items.push(x);
-              if (size(v) > LIMIT) { v.items.pop(); rest.push(x); } else placed.push(x);
+              var k = v.items.findIndex(function (y) { return y && y.id === x.id; });
+              if (k >= 0) { v.items[k] = x; placed++; bytes = size(v); return; } // 前回の送信が届いていた
+              var add = size(x) + (v.items.length ? 1 : 0);
+              if (bytes + add > LIMIT) { rest.push(x); return; }
+              v.items.push(x); bytes += add; placed++;
             });
-            return { changed: placed.length > 0, rest: rest, placed: placed };
+            return { changed: placed > 0, rest: rest };
           });
-          (r.placed || []).forEach(function (x) { st.shardOf.set(x.id, pick); st.snap.set(x.id, JSON.stringify(x)); });
-          pending = r.rest || batch;
+          pending = r.rest || [];
         }
       }
 
-      async function load() {
-        var wanted = [metaKey]; for (var i = 0; i < SHARDS; i++) wanted.push(key(i));
-        var got = {}, props = null;
-        try { props = await listAll(); } catch (_) { props = null; }
-        var listOk = props && wanted.every(function (k) { return !props[k] || (props[k].value !== undefined && props[k].version); });
-        if (listOk) {
-          wanted.forEach(function (k) { got[k] = props[k] ? { value: props[k].value, version: props[k].version.number } : { value: null, version: null }; });
-        } else {
-          var arr = await Promise.all(wanted.map(getOne));
-          wanted.forEach(function (k, n) { got[k] = arr[n]; });
-        }
-        st.meta = got[metaKey].value || {};
-        st.shardOf = new Map(); st.snap = new Map();
-        var items = [];
-        for (var s = 0; s < SHARDS; s++) {
-          var v = got[key(s)].value || { items: [] };
-          st.shardBytes[s] = size(v);
-          (v.items || []).forEach(function (x) {
-            if (!x || !x.id || st.shardOf.has(x.id)) return;
-            st.shardOf.set(x.id, s); st.snap.set(x.id, JSON.stringify(x)); items.push(x);
-          });
-        }
-        // 旧形式(索引にitemsを直接持っていた)のデータは読み取り専用で一緒に表示し、書き込みは本人が保存するときに移行する。
-        st.legacy = Array.isArray(st.meta.items) ? st.meta.items.filter(function (x) { return x && x.id && !st.shardOf.has(x.id); }) : null;
-        (st.legacy || []).forEach(function (x) { items.push(x); });
-        items.sort(function (a, b) { return String(a.createdAt || '').localeCompare(String(b.createdAt || '')); });
-        var tags = (st.meta.tags && st.meta.tags.length) ? st.meta.tags : (st.meta.categories && st.meta.categories.length) ? st.meta.categories : null;
-        st.tagsSnap = JSON.stringify(tags);
-        return { items: items, tags: tags, meta: st.meta };
-      }
-
-      // 旧形式からの移行。先に分割先へ書いてから索引を小さくするので、途中で失敗しても旧データは残る。
-      async function migrate() {
-        if (!st.legacy) return false;
-        if (st.legacy.length) await place(st.legacy);
-        await mutateMeta(function (m) {
-          delete m.items; m.schema = 2; m.shards = SHARDS;
-          if (!m.tags && m.categories) m.tags = m.categories;
+      async function pushInner() {
+        if (!st.outbox.length) return { pushed: 0, changed: false };
+        var pr = await pullInner(); // 他のPCの変更を先に取り込んでから、置き場所を決める
+        view();
+        var batch = st.outbox.slice(), done = new Set(batch.map(function (o) { return o.op; }));
+        var plan = new Map(), fresh = new Map(), tagsOp = null;
+        function at(i) { if (!plan.has(i)) plan.set(i, { put: new Map(), del: new Set() }); return plan.get(i); }
+        batch.forEach(function (o) {
+          if (o.type === 'tags') { tagsOp = mergeTags(o.tags, tagsOp); return; }
+          var id = o.type === 'put' ? o.item.id : o.id, i = st.where.get(id);
+          if (o.type === 'del') { fresh.delete(id); if (i != null) { at(i).put.delete(id); at(i).del.add(id); } return; }
+          if (i != null) at(i).put.set(id, o.item);
+          else if (!o.known) fresh.set(id, o.item);
+          else fresh.delete(id); // 他のPCで削除済み
         });
-        st.legacy = null;
-        return true;
-      }
-
-      // 画面上の一覧(items)と前回保存した状態の差分だけを、該当する領域に書き込む。
-      async function sync(items, tags) {
-        await migrate();
-        var byId = new Map(items.map(function (x) { return [x.id, x]; }));
-        var ops = new Map();
-        function op(i) { if (!ops.has(i)) ops.set(i, { remove: new Set(), upsert: new Map() }); return ops.get(i); }
-        st.shardOf.forEach(function (i, id) { if (!byId.has(id)) op(i).remove.add(id); });
-        var fresh = [];
-        items.forEach(function (x) {
-          if (!st.shardOf.has(x.id)) fresh.push(x);
-          else if (st.snap.get(x.id) !== JSON.stringify(x)) op(st.shardOf.get(x.id)).upsert.set(x.id, x);
-        });
-        var moved = [];
-        for (var entry of ops) {
-          var i = entry[0], o = entry[1];
-          var r = await mutateShard(i, function (v) {
-            var out = [], over = [];
-            v.items = v.items.filter(function (x) { return !o.remove.has(x.id); })
-              .map(function (x) { return o.upsert.has(x.id) ? o.upsert.get(x.id) : x; });
+        var spill = [];
+        for (var e of plan) {
+          var o = e[1];
+          var r = await writeShard(e[0], function (v) {
+            var over = [];
+            // 他のPCで削除済みの項目への編集は捨てる(消したものを復活させない)
+            v.items = v.items.filter(function (x) { return x && !o.del.has(x.id); })
+              .map(function (x) { return o.put.has(x.id) ? o.put.get(x.id) : x; });
             // 編集で大きくなって入りきらない場合は、その項目だけ別の領域へ移す
             while (size(v) > LIMIT) {
               var idx = -1;
-              for (var n = v.items.length - 1; n >= 0; n--) if (o.upsert.has(v.items[n].id)) { idx = n; break; }
+              for (var n = v.items.length - 1; n >= 0; n--) if (o.put.has(v.items[n].id)) { idx = n; break; }
               if (idx < 0) break;
               over.push(v.items.splice(idx, 1)[0]);
             }
             return { over: over };
           });
-          o.remove.forEach(function (id) { st.shardOf.delete(id); st.snap.delete(id); });
-          o.upsert.forEach(function (x, id) { st.snap.set(id, JSON.stringify(x)); });
-          (r.over || []).forEach(function (x) { st.shardOf.delete(x.id); moved.push(x); });
+          spill = spill.concat(r.over || []);
         }
-        if (fresh.length || moved.length) await place(fresh.concat(moved));
-        if (tags && JSON.stringify(tags) !== st.tagsSnap) {
-          await mutateMeta(function (m) {
-            var merged = tags.slice();
-            (Array.isArray(m.tags) ? m.tags : []).forEach(function (t) { if (merged.indexOf(t) < 0) merged.push(t); });
-            m.tags = merged; m.schema = 2; m.shards = SHARDS;
+        var toPlace = Array.from(fresh.values()).concat(spill);
+        if (toPlace.length) await place(toPlace);
+        var count = shardCount(), now = new Date().toISOString();
+        var mm = await mutate(metaKey, function (m) {
+          m.schema = 3;
+          m.shardCount = Math.max(+m.shardCount || +m.shards || 0, count);
+          var sv = m.shardVersions = m.shardVersions && typeof m.shardVersions === 'object' ? m.shardVersions : {};
+          var sb = m.shardBytes = m.shardBytes && typeof m.shardBytes === 'object' ? m.shardBytes : {};
+          Object.keys(st.state.versions).forEach(function (i) {
+            var lv = st.state.versions[i];
+            if (lv && !(sv[i] >= lv)) { sv[i] = lv; sb[i] = st.state.bytes[i] || 0; }
           });
-          st.tagsSnap = JSON.stringify(tags);
-        }
+          if (tagsOp) m.tags = mergeTags(tagsOp, m.tags);
+          m.updatedAt = now;
+        });
+        var m = mm.value;
+        st.state.meta = m;
+        if (Array.isArray(m.tags) && m.tags.length) st.state.tags = m.tags;
+        st.state.shardCount = m.shardCount;
+        // 送っている間に他のPCが書いた領域があれば読む
+        var stale = Object.keys(m.shardVersions).filter(function (i) { return !((st.state.versions[i] || 0) >= m.shardVersions[i]); });
+        await fetchShards(stale);
+        st.state.updatedAt = m.updatedAt; st.state.complete = true;
+        st.outbox = await cache.update(P + 'outbox', function (cur) { return (cur || []).filter(function (x) { return !done.has(x.op); }); });
+        await saveLocal([]);
+        return { pushed: batch.length, changed: pr.changed || stale.length > 0 };
       }
 
-      // 追加専用(ポップアップ用): 他のアイテムには触れずに足すだけ。
-      async function addItems(newItems, tags) {
-        await migrate();
-        await place(newItems);
-        if (tags && JSON.stringify(tags) !== st.tagsSnap) {
-          await mutateMeta(function (m) {
-            var cur = Array.isArray(m.tags) ? m.tags : [];
-            tags.forEach(function (t) { if (cur.indexOf(t) < 0) cur.push(t); });
-            m.tags = cur; m.schema = 2; m.shards = SHARDS;
+      return {
+        // PC に保存してある分を読む(通信なし)
+        open: async function () { await loadLocal(); return view(); },
+        view: view,
+        // 同期用ページの索引だけ読み、変わっていれば変わった領域だけ取り込む。full: すべて読み直す
+        pull: function (o) { return withLock(lockName, async function () { await loadLocal(); var r = await pullInner(o); r.view = view(); return r; }); },
+        // 編集を PC に保存して未送信キューに積む。ops: [{type:'put', item}] / [{type:'del', id}]
+        apply: async function (ops, tags) {
+          view();
+          // known: 編集した時点で同期用ページに既にあった項目か(後で他のPCが消していたら、編集は捨てる)
+          var add = (ops || []).map(function (o) {
+            var x = Object.assign({ op: rid() }, o);
+            if (x.type === 'put') x.known = st.where.has(x.item.id) || st.outbox.some(function (q) { return q.type === 'put' && q.known && q.item.id === x.item.id; });
+            return x;
           });
-          st.tagsSnap = JSON.stringify(st.meta.tags);
-        }
-      }
-
-      function usage() {
-        var used = 0; for (var i = 0; i < SHARDS; i++) used += st.shardBytes[i] || 0;
-        return { used: used, total: SHARDS * LIMIT };
-      }
-      return { load: load, migrate: migrate, needsMigration: function () { return !!st.legacy; }, sync: sync, addItems: addItems, mutateMeta: mutateMeta, usage: usage, meta: function () { return st.meta; } };
+          if (tags) add.push({ op: rid(), type: 'tags', tags: tags.slice() });
+          if (!add.length) return view();
+          st.outbox = await cache.update(P + 'outbox', function (cur) { return (Array.isArray(cur) ? cur : []).concat(add); });
+          announce();
+          return view();
+        },
+        // 未送信キューを同期用ページへ送る
+        push: function () { return withLock(lockName, async function () { await loadLocal(); var r = await pushInner(); r.view = view(); return r; }); },
+        // 索引の一部だけ書き換える(iPhone取込の進み具合など。最終同期日時は変えない)
+        mutateMeta: function (fn) {
+          return withLock(lockName, async function () {
+            await loadLocal();
+            var out = await mutate(metaKey, fn);
+            st.state.meta = out.value; await saveLocal([]);
+            return out.result;
+          });
+        },
+        meta: function () { return st.state.meta || {}; },
+        pending: function () { return view().pending; },
+        usage: function () {
+          var used = 0; Object.keys(st.state.bytes).forEach(function (i) { used += st.state.bytes[i] || 0; });
+          return { used: used, total: shardCount() * LIMIT, shards: shardCount() };
+        },
+        onChange: function (cb) { listeners.push(cb); },
+        cacheKind: function () { return cache.kind; },
+        pageId: pageId
+      };
     }
-    return { create: create, SHARDS: SHARDS, LIMIT: LIMIT };
+    return { create: create, memCache: memCache, mergeTags: mergeTags, LIMIT: LIMIT, DEFAULT_SHARDS: DEFAULT_SHARDS };
   })();
-  // END LC STORE
+  // END LC SYNC
 
   // BIZ UDPゴシック(Google Fonts)。Shadow DOM内では@font-faceが効かないので<head>に読み込む。使えない環境ではWindows標準のBIZ UDPゴシック等で表示。
   if (!document.getElementById('lc-font-biz-udp')) {
@@ -368,7 +578,7 @@
     els.save.disabled = true;
     setStatus('追加中...');
 
-    var added = [], skipped = [], failed = [];
+    var added = [], skipped = [], failed = [], queued = [];
 
     var chain = Promise.resolve();
     targets.forEach(function (target) {
@@ -389,12 +599,16 @@
         var mergedTags = data.tags.slice();
         tags.forEach(function (t) { if (mergedTags.indexOf(t) === -1) mergedTags.push(t); });
 
-        // 16分割の空きがある領域にだけ書き込む(他のリンクには触れない)
-        return data.store.addItems([newItem], mergedTags)
+        // まず PC に保存(すぐ終わる) → 同期用ページの空きがある領域にだけ書き込む(他のリンクには触れない)
+        return data.store.apply([{ type: 'put', item: newItem }], mergedTags)
           .then(function () {
             data.items.push(newItem);
             data.tags = mergedTags;
-            added.push(target.label);
+            return data.store.push().then(function () { added.push(target.label); }, function (err) {
+              console.error(err);
+              if (err && /いっぱい/.test(err.message)) failed.push(target.label + '(容量不足)');
+              else queued.push(target.label);
+            });
           })
           .catch(function (err) {
             console.error(err);
@@ -408,15 +622,28 @@
       var parts = [];
       if (added.length) parts.push('追加: ' + added.join('、'));
       if (skipped.length) parts.push('重複でスキップ: ' + skipped.join('、'));
+      if (queued.length) parts.push('PCに保存(本体ページを開くと送信): ' + queued.join('、'));
       if (failed.length) parts.push('失敗: ' + failed.join('、'));
-      var isError = failed.length > 0 && added.length === 0;
+      var isError = failed.length > 0 && added.length === 0 && queued.length === 0;
       setStatus(parts.join(' / ') || '対象の追加先がありませんでした', isError);
 
-      if (added.length && !failed.length) {
+      if ((added.length || queued.length) && !failed.length) {
         setTimeout(function () { window.close(); }, 1400);
       }
     });
   });
+
+  // 本体ページが同期用ページを別にしているときは、本体ページの目印(link-collector-sync)に書いてある
+  function resolveSyncPage(t) {
+    if (t.syncPageId) return Promise.resolve({ pageId: String(t.syncPageId), key: CONFIG.PROPERTY_KEY });
+    return fetch('/rest/api/content/' + encodeURIComponent(t.id) + '/property/link-collector-sync', { headers: { Accept: 'application/json' }, credentials: 'same-origin', cache: 'no-store' })
+      .then(function (res) { return res.ok ? res.json() : null; })
+      .catch(function () { return null; })
+      .then(function (d) {
+        var v = d && d.value;
+        return v && v.syncPageId ? { pageId: String(v.syncPageId), key: v.key || CONFIG.PROPERTY_KEY } : { pageId: String(t.id), key: CONFIG.PROPERTY_KEY };
+      });
+  }
 
   function init() {
     var targets = enabledTargets();
@@ -467,13 +694,20 @@
           return;
         }
 
-        var stores = validTargets.map(function (t) { return LCStore.create(t.id, CONFIG.PROPERTY_KEY); });
-        return Promise.all(stores.map(function (st) { return st.load(); })).then(function (results) {
+        // 同期用ページを決めて PC の保存領域を開き、変わった分だけ確認する(重複チェック用)
+        return Promise.all(validTargets.map(function (t) {
+          return resolveSyncPage(t).then(function (sync) {
+            var store = LCSync.create({ pageId: sync.pageId, metaKey: sync.key, shards: CONFIG.SHARD_COUNT });
+            return store.open().then(function () {
+              return store.pull().then(function (r) { return r.view; }, function (e) { console.warn('[link-quickadd]', e); return store.view(); });
+            }).then(function (view) { return { store: store, view: view }; });
+          });
+        })).then(function (results) {
         var tagPool = [];
         validTargets.forEach(function (t, i) {
-          var data = results[i];
+          var data = results[i].view;
           var tags = data.tags || DEFAULT_TAGS.slice();
-          state.targetsData[t.id] = { store: stores[i], items: data.items, tags: tags };
+          state.targetsData[t.id] = { store: results[i].store, items: data.items, tags: tags };
           tags.forEach(function (tag) { if (tagPool.indexOf(tag) === -1) tagPool.push(tag); });
         });
         state.tagSuggestionPool = tagPool;

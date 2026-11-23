@@ -1,13 +1,16 @@
 /*!
- * リンク集 for Confluence (Server / Data Center) — 本体 v3.1.0
+ * リンク集 for Confluence (Server / Data Center) — 本体 v4.0.0
  *
  * 使い方: このファイルをConfluenceのページに添付し、link-collector.embed.html の内容を
  *         本体ページの HTML マクロに貼る。設定は埋め込みHTML側に書くので、このファイルは編集不要。
  *
- * 保存先: ページの Content Property
- *   link-collector-data        … 索引(タグ一覧・iPhone取込の進み具合)
- *   link-collector-data-00〜15 … リンク本体(16分割・1個30,000バイトまで)
- * 旧形式(1つのプロパティに items を直接保存)は本人が開いたときに自動で16分割へ移行する。
+ * 表示: PC の IndexedDB に保存した一覧をすぐ表示し、そのあとで同期を確認する。
+ * PC間の同期: 同期用ページ(SYNC_PAGE_ID)の Content Property
+ *   link-collector-data        … 索引(最終同期日時・各領域の版番号・タグ・iPhone取込の進み具合)
+ *   link-collector-data-00〜31 … リンク本体(既定32分割・1個30,000バイトまで)
+ *   開いたときは索引だけを読み、最終同期日時が PC の記録と同じなら通信はそれで終わり。
+ * iPhone(GitHub)からの取込: 表示と PC 間同期が終わってから、少し後で行う。
+ * 本体ページに残っている旧データ(v3以前)は、本人が開いたときに同期用ページへ移す。
  *
  * 権限: /rest/api/user/current のユーザー名が OWNER_USERNAME と一致するときだけ編集UIを表示する。
  *       これは表示の制御で、Confluence のページ編集権限の代わりにはならない。
@@ -27,11 +30,14 @@
     '要確認'
   ];
 
-  var VERSION = '3.1.0';
+  var VERSION = '4.0.0';
   // 設定は埋め込みHTML側の window.LINK_COLLECTOR_CONFIG に書く(このファイルは全ページ共通・編集不要)
   var CONFIG = {
     OWNER_USERNAME: '',                  // 自分のConfluenceユーザー名(一致する人だけ編集UIを表示)
-    PROPERTY_KEY: 'link-collector-data', // 索引のキー。リンク本体は <KEY>-00〜15 の16個に分割保存(通常は変更しない)
+    SYNC_PAGE_ID: '',                    // PC間同期に使う別ページのID(空なら本体ページ自身に保存)
+    SHARD_COUNT: 32,                     // 同期用ページのリンク本体の分割数(1個30,000バイト)
+    RELAY_DELAY_MS: 4000,                // iPhoneからの自動取込を始めるまでの待ち時間
+    PROPERTY_KEY: 'link-collector-data', // 索引のキー。リンク本体は <KEY>-00〜 に分割保存(通常は変更しない)
     QUICK_ADD_PAGE_URL: '',              // 追加用ポップアップページのURL(空なら本体ページを開く)
     DISABLED_SPACES: [],                 // このスペースキーでは閲覧のみ
     DISABLED_DOMAINS: [],                // このドメインでは閲覧のみ
@@ -42,9 +48,8 @@
   Object.keys(CONFIG).forEach(function (k) { if (USER_CONFIG[k] !== undefined) CONFIG[k] = USER_CONFIG[k]; });
   window.LinkCollector = { version: VERSION };
 
-  // BEGIN LC STORE (link-collector.html と link-collector-quick-add.html で同じ内容)
+  // BEGIN LEGACY STORE (v3.1 までの保存形式。本体ページに残っている旧データを読む/移すときだけ使う)
   // リンク本体を16個のContent Property(<KEY>-00〜-15)に分けて保存する。<KEY>本体はタグと取込状況だけの小さな索引。
-  // 1個あたりは公式ドキュメントの32KBより少し小さい30,000バイト(UTF-8)までに抑える。
   var LCStore = (function () {
     var SHARDS = 16, LIMIT = 30000;
     function size(v) { return new TextEncoder().encode(JSON.stringify(v)).length; }
@@ -237,7 +242,413 @@
     }
     return { create: create, SHARDS: SHARDS, LIMIT: LIMIT };
   })();
-  // END LC STORE
+  // END LEGACY STORE
+
+  // BEGIN LC SYNC (link-collector.js と link-collector-quick-add.js で同じ内容)
+  // 表示は PC の IndexedDB から。Confluence(同期用ページの Content Property)とは差分だけやり取りする。
+  //   同期用ページ  <KEY>        … 索引: 最終同期日時(updatedAt)・各領域の版番号・タグ・iPhone取込の進み具合
+  //                <KEY>-00〜NN … リンク本体(既定32分割・1個30,000バイトまで)
+  // 開いたときは索引だけを読み、updatedAt が PC の記録と同じなら通信はそれで終わり。
+  // 違うときは版番号が上がった領域だけを読む。編集はまず PC に保存(未送信キュー)してから送る。
+  var LCSync = (function () {
+    var LIMIT = 30000, DEFAULT_SHARDS = 32, MAX_SHARDS = 100;
+    var enc = new TextEncoder();
+    function size(v) { return enc.encode(JSON.stringify(v)).length; }
+    function pad(i) { i = +i; return (i < 10 ? '0' : '') + i; }
+    function rid() { return Date.now().toString(36) + Math.random().toString(36).slice(2, 8); }
+    function sleep(ms) { return new Promise(function (r) { setTimeout(r, ms); }); }
+    function byCreated(a, b) { return String(a.createdAt || '').localeCompare(String(b.createdAt || '')); }
+    // first の順を優先し、other にしかないタグを後ろに足す(他のPCで増えたタグを消さない)
+    function mergeTags(first, other) {
+      var out = Array.isArray(first) ? first.slice() : [];
+      (Array.isArray(other) ? other : []).forEach(function (t) { if (out.indexOf(t) < 0) out.push(t); });
+      return out;
+    }
+    async function pool(list, n, fn) {
+      var out = new Array(list.length), next = 0;
+      await Promise.all(Array.from({ length: Math.min(n, list.length) }, async function () {
+        while (next < list.length) { var i = next++; out[i] = await fn(list[i]); }
+      }));
+      return out;
+    }
+
+    // ---- PC側の保存先 ----
+    var memStores = {};
+    function memCache(name) {
+      var m = memStores[name || 'default'] = memStores[name || 'default'] || new Map();
+      function clone(v) { return v === undefined ? undefined : JSON.parse(JSON.stringify(v)); }
+      return {
+        kind: 'memory',
+        getMany: async function (keys) { var o = {}; keys.forEach(function (k) { o[k] = clone(m.get(k)); }); return o; },
+        putMany: async function (obj) { Object.keys(obj).forEach(function (k) { if (obj[k] === undefined) m.delete(k); else m.set(k, clone(obj[k])); }); },
+        update: async function (k, fn) { var v = fn(clone(m.get(k))); m.set(k, clone(v)); return clone(v); }
+      };
+    }
+    function idbCache(name) {
+      var dbp = null, fallback = null;
+      function db() {
+        if (!dbp) dbp = new Promise(function (res, rej) {
+          var r = indexedDB.open(name || 'link-collector', 1);
+          r.onupgradeneeded = function () { r.result.createObjectStore('kv'); };
+          r.onsuccess = function () { r.result.onversionchange = function () { r.result.close(); dbp = null; }; res(r.result); };
+          r.onerror = function () { rej(r.error); };
+          r.onblocked = function () { rej(new Error('IndexedDB blocked')); };
+        });
+        return dbp;
+      }
+      function run(mode, fn) {
+        return db().then(function (d) {
+          return new Promise(function (res, rej) {
+            var t = d.transaction('kv', mode), box = {};
+            t.oncomplete = function () { res(box.v); };
+            t.onerror = t.onabort = function () { rej(t.error || new Error('IndexedDB error')); };
+            fn(t.objectStore('kv'), box);
+          });
+        });
+      }
+      // プライベートウィンドウ等で IndexedDB が使えないときは、そのタブの中だけで覚える(毎回 Confluence から読む)
+      function guard(method, args, go) {
+        if (fallback) return fallback[method].apply(null, args);
+        return go().catch(function (e) {
+          if (typeof console !== "undefined") console.warn('[link-collector] IndexedDB が使えないため一時保存に切り替えます', e);
+          fallback = memCache('idb-fallback:' + (name || ''));
+          return fallback[method].apply(null, args);
+        });
+      }
+      return {
+        kind: 'indexeddb',
+        getMany: function (keys) {
+          return guard('getMany', [keys], function () {
+            return run('readonly', function (s, box) {
+              box.v = {};
+              keys.forEach(function (k) { s.get(k).onsuccess = function (e) { box.v[k] = e.target.result; }; });
+            });
+          });
+        },
+        putMany: function (obj) {
+          return guard('putMany', [obj], function () {
+            return run('readwrite', function (s) {
+              Object.keys(obj).forEach(function (k) { if (obj[k] === undefined) s.delete(k); else s.put(obj[k], k); });
+            });
+          });
+        },
+        // 読んで書くまでを1トランザクションで(本体とポップアップが同時に未送信キューへ足しても消えない)
+        update: function (k, fn) {
+          return guard('update', [k, fn], function () {
+            return run('readwrite', function (s, box) {
+              s.get(k).onsuccess = function (e) { box.v = fn(e.target.result); s.put(box.v, k); };
+            });
+          });
+        }
+      };
+    }
+
+    // 同じPCの別タブ(本体とポップアップ)が同時に送らないように。Web Locks が無い環境ではこのタブの中だけで順番待ち。
+    var localLocks = {};
+    function withLock(name, fn) {
+      if (typeof navigator !== 'undefined' && navigator.locks && navigator.locks.request) return navigator.locks.request(name, fn);
+      var prev = localLocks[name] || Promise.resolve();
+      var p = prev.catch(function () {}).then(fn);
+      localLocks[name] = p.catch(function () {});
+      return p;
+    }
+
+    function create(opts) {
+      var pageId = String(opts.pageId), metaKey = opts.metaKey || 'link-collector-data';
+      var f = opts.fetch || window.fetch.bind(window);
+      var cache = opts.cache || (typeof indexedDB !== 'undefined' ? idbCache() : memCache());
+      var wantShards = Math.max(1, Math.min(MAX_SHARDS, +opts.shards || DEFAULT_SHARDS));
+      var P = 'p' + pageId + ':' + metaKey + ':';
+      var lockName = 'lc-sync:' + pageId + ':' + metaKey;
+      var base = (opts.contextPath || '') + '/rest/api/content/' + encodeURIComponent(pageId) + '/property';
+      var chan = null, listeners = [];
+      if (opts.broadcast !== false && typeof BroadcastChannel !== 'undefined') {
+        chan = new BroadcastChannel(lockName);
+        chan.onmessage = function () { listeners.forEach(function (cb) { try { cb(); } catch (_) {} }); };
+      }
+      function freshState() { return { updatedAt: null, complete: false, versions: {}, bytes: {}, tags: null, shardCount: 0, meta: {}, remoteEmpty: null, lastCheckedAt: null }; }
+      var st = { state: freshState(), shards: {}, outbox: [], where: new Map() };
+      function key(i) { return metaKey + '-' + pad(i); }
+
+      // ---- Confluence ----
+      async function req(method, path, body) {
+        var res;
+        try {
+          res = await f(base + path, {
+            method: method, credentials: 'same-origin', cache: 'no-store',
+            headers: { Accept: 'application/json', 'Content-Type': 'application/json' },
+            body: body ? JSON.stringify(body) : undefined
+          });
+        } catch (e) { var ne = new Error('Confluence に接続できません'); ne.offline = true; throw ne; }
+        if (res.status === 404 && method === 'GET') return null;
+        if (!res.ok) {
+          var t = ''; try { t = await res.text(); } catch (_) {}
+          var e = new Error('Confluence HTTP ' + res.status + (t ? ': ' + t.slice(0, 160) : ''));
+          e.status = res.status; throw e;
+        }
+        return res.json();
+      }
+      async function getOne(k) {
+        var d = await req('GET', '/' + encodeURIComponent(k));
+        return d ? { value: d.value, version: d.version && d.version.number } : { value: null, version: null };
+      }
+      async function put(k, value, version) {
+        if (version == null) return (await req('POST', '', { key: k, value: value })).version.number;
+        return (await req('PUT', '/' + encodeURIComponent(k), { key: k, value: value, version: { number: version + 1 } })).version.number;
+      }
+      // 最新を読み直してから書く。他のPCやタブと同時に保存して 409 になったら、読み直して再試行。
+      async function mutate(k, fn) {
+        for (var attempt = 0; attempt < 6; attempt++) {
+          var g = await getOne(k);
+          var v = g.value && typeof g.value === 'object' ? g.value : {};
+          var r = fn(v) || {};
+          if (r.changed === false) return { result: r, value: v, version: g.version };
+          try { return { result: r, value: v, version: await put(k, v, g.version) }; }
+          catch (e) {
+            if (e.status === 409 || (g.version == null && e.status === 400)) { await sleep(80 * attempt + Math.random() * 120); continue; }
+            throw e;
+          }
+        }
+        throw new Error('別の保存と競合しました。少し待ってからもう一度お試しください。');
+      }
+
+      // ---- PC側 ----
+      async function loadLocal() {
+        var g = await cache.getMany([P + 'state', P + 'outbox']);
+        st.state = Object.assign(freshState(), g[P + 'state'] || {});
+        st.outbox = Array.isArray(g[P + 'outbox']) ? g[P + 'outbox'] : [];
+        var ids = Object.keys(st.state.versions);
+        var s = ids.length ? await cache.getMany(ids.map(function (i) { return P + 's' + pad(i); })) : {};
+        st.shards = {};
+        ids.forEach(function (i) {
+          var v = s[P + 's' + pad(i)];
+          if (v && Array.isArray(v.items)) st.shards[i] = v.items;
+          else { delete st.state.versions[i]; st.state.complete = false; } // 欠けていたら次の確認で読み直す
+        });
+      }
+      function announce() { if (chan) try { chan.postMessage('changed'); } catch (_) {} }
+      async function saveLocal(ids) {
+        var o = {}; o[P + 'state'] = st.state;
+        (ids || []).forEach(function (i) { o[P + 's' + pad(i)] = { items: st.shards[i] || [] }; });
+        await cache.putMany(o);
+        announce();
+      }
+
+      function view() {
+        var map = new Map(), where = new Map();
+        Object.keys(st.shards).sort(function (a, b) { return a - b; }).forEach(function (i) {
+          st.shards[i].forEach(function (x) { if (x && x.id && !map.has(x.id)) { map.set(x.id, x); where.set(x.id, +i); } });
+        });
+        var meta = st.state.meta || {};
+        // 旧形式(索引に items を直接持っていた)のデータも表示する。書き込みは本人が開いたときに分割へ移す。
+        var legacy = Array.isArray(meta.items) ? meta.items.filter(function (x) { return x && x.id && !map.has(x.id); }) : [];
+        legacy.forEach(function (x) { map.set(x.id, x); });
+        var tags = st.state.tags, pending = 0;
+        st.outbox.forEach(function (o) {
+          if (o.type === 'put') { map.set(o.item.id, o.item); pending++; }
+          else if (o.type === 'del') { map.delete(o.id); pending++; }
+          else if (o.type === 'tags') tags = mergeTags(o.tags, tags);
+        });
+        st.where = where;
+        return {
+          items: Array.from(map.values()).sort(byCreated),
+          tags: tags && tags.length ? tags.slice() : null,
+          pending: pending,
+          hasData: map.size > 0 || !!st.state.updatedAt,
+          updatedAt: st.state.updatedAt,
+          lastCheckedAt: st.state.lastCheckedAt,
+          remoteEmpty: st.state.remoteEmpty,
+          legacyInline: legacy.length
+        };
+      }
+
+      function remoteVersions(m) {
+        if (m.shardVersions && typeof m.shardVersions === 'object') return m.shardVersions;
+        // 旧形式(v3.1以前): 版番号の記録が無いので、16個すべてを確認する
+        var o = {}, n = Math.min(MAX_SHARDS, +m.shards || 16);
+        for (var i = 0; i < n; i++) o[i] = Infinity;
+        return o;
+      }
+      async function fetchShards(ids) {
+        if (!ids.length) return;
+        var got = await pool(ids, 6, function (i) { return getOne(key(i)); });
+        ids.forEach(function (i, n) {
+          var r = got[n], v = r.value && typeof r.value === 'object' ? r.value : { items: [] };
+          st.shards[i] = Array.isArray(v.items) ? v.items : [];
+          st.state.versions[i] = r.version || 0;
+          st.state.bytes[i] = r.value ? size(r.value) : 0;
+        });
+        await saveLocal(ids);
+      }
+      function shardCount() {
+        var m = st.state.meta || {};
+        return Math.min(MAX_SHARDS, Math.max(st.state.shardCount || 0, +m.shardCount || +m.shards || 0, wantShards));
+      }
+
+      async function pullInner(o) {
+        o = o || {};
+        var g = await getOne(metaKey);
+        var m = g.value && typeof g.value === 'object' ? g.value : null;
+        var cur = st.state;
+        cur.lastCheckedAt = new Date().toISOString();
+        if (!m) { cur.meta = {}; cur.remoteEmpty = true; await saveLocal([]); return { changed: false, empty: true, pulled: 0 }; }
+        cur.remoteEmpty = false;
+        var before = JSON.stringify([cur.tags, (cur.meta || {}).items ? cur.meta.items.length : 0]);
+        cur.meta = m;
+        if (!o.full && cur.complete && m.updatedAt && m.updatedAt === cur.updatedAt) { await saveLocal([]); return { changed: false, pulled: 0 }; }
+        if (o.full) { st.shards = {}; cur.versions = {}; cur.bytes = {}; }
+        var rv = remoteVersions(m);
+        var need = Object.keys(rv).filter(function (i) { return !((cur.versions[i] || 0) >= rv[i]); });
+        await fetchShards(need);
+        cur.tags = Array.isArray(m.tags) && m.tags.length ? m.tags : (Array.isArray(m.categories) && m.categories.length ? m.categories : cur.tags);
+        cur.shardCount = Math.max(cur.shardCount || 0, +m.shardCount || +m.shards || 0);
+        cur.updatedAt = m.updatedAt || null; cur.complete = true;
+        await saveLocal([]);
+        var after = JSON.stringify([cur.tags, m.items ? m.items.length : 0]);
+        return { changed: need.length > 0 || before !== after, pulled: need.length };
+      }
+
+      async function writeShard(i, fn) {
+        var out = await mutate(key(i), function (v) { v.items = Array.isArray(v.items) ? v.items : []; return fn(v); });
+        if (out.version != null) {
+          st.shards[i] = out.value.items; st.state.versions[i] = out.version; st.state.bytes[i] = size(out.value);
+          await saveLocal([i]); // 1領域ごとに記録しておく(途中で失敗しても二重登録にならない)
+        }
+        return out.result;
+      }
+      // 空きの多い領域から詰める。入りきらなければ次の領域へ。
+      async function place(list) {
+        var pending = list.slice(), tried = new Set(), count = shardCount();
+        while (pending.length) {
+          var pick = -1;
+          for (var i = 0; i < count; i++) if (!tried.has(i) && (pick < 0 || (st.state.bytes[i] || 0) < (st.state.bytes[pick] || 0))) pick = i;
+          if (pick < 0) throw new Error('保存領域(' + count + '個)がいっぱいです。' + pending.length + '件を保存できませんでした。不要なリンクを削除してください。');
+          tried.add(pick);
+          var batch = pending;
+          var r = await writeShard(pick, function (v) {
+            var rest = [], placed = 0, bytes = size(v);
+            batch.forEach(function (x) {
+              var k = v.items.findIndex(function (y) { return y && y.id === x.id; });
+              if (k >= 0) { v.items[k] = x; placed++; bytes = size(v); return; } // 前回の送信が届いていた
+              var add = size(x) + (v.items.length ? 1 : 0);
+              if (bytes + add > LIMIT) { rest.push(x); return; }
+              v.items.push(x); bytes += add; placed++;
+            });
+            return { changed: placed > 0, rest: rest };
+          });
+          pending = r.rest || [];
+        }
+      }
+
+      async function pushInner() {
+        if (!st.outbox.length) return { pushed: 0, changed: false };
+        var pr = await pullInner(); // 他のPCの変更を先に取り込んでから、置き場所を決める
+        view();
+        var batch = st.outbox.slice(), done = new Set(batch.map(function (o) { return o.op; }));
+        var plan = new Map(), fresh = new Map(), tagsOp = null;
+        function at(i) { if (!plan.has(i)) plan.set(i, { put: new Map(), del: new Set() }); return plan.get(i); }
+        batch.forEach(function (o) {
+          if (o.type === 'tags') { tagsOp = mergeTags(o.tags, tagsOp); return; }
+          var id = o.type === 'put' ? o.item.id : o.id, i = st.where.get(id);
+          if (o.type === 'del') { fresh.delete(id); if (i != null) { at(i).put.delete(id); at(i).del.add(id); } return; }
+          if (i != null) at(i).put.set(id, o.item);
+          else if (!o.known) fresh.set(id, o.item);
+          else fresh.delete(id); // 他のPCで削除済み
+        });
+        var spill = [];
+        for (var e of plan) {
+          var o = e[1];
+          var r = await writeShard(e[0], function (v) {
+            var over = [];
+            // 他のPCで削除済みの項目への編集は捨てる(消したものを復活させない)
+            v.items = v.items.filter(function (x) { return x && !o.del.has(x.id); })
+              .map(function (x) { return o.put.has(x.id) ? o.put.get(x.id) : x; });
+            // 編集で大きくなって入りきらない場合は、その項目だけ別の領域へ移す
+            while (size(v) > LIMIT) {
+              var idx = -1;
+              for (var n = v.items.length - 1; n >= 0; n--) if (o.put.has(v.items[n].id)) { idx = n; break; }
+              if (idx < 0) break;
+              over.push(v.items.splice(idx, 1)[0]);
+            }
+            return { over: over };
+          });
+          spill = spill.concat(r.over || []);
+        }
+        var toPlace = Array.from(fresh.values()).concat(spill);
+        if (toPlace.length) await place(toPlace);
+        var count = shardCount(), now = new Date().toISOString();
+        var mm = await mutate(metaKey, function (m) {
+          m.schema = 3;
+          m.shardCount = Math.max(+m.shardCount || +m.shards || 0, count);
+          var sv = m.shardVersions = m.shardVersions && typeof m.shardVersions === 'object' ? m.shardVersions : {};
+          var sb = m.shardBytes = m.shardBytes && typeof m.shardBytes === 'object' ? m.shardBytes : {};
+          Object.keys(st.state.versions).forEach(function (i) {
+            var lv = st.state.versions[i];
+            if (lv && !(sv[i] >= lv)) { sv[i] = lv; sb[i] = st.state.bytes[i] || 0; }
+          });
+          if (tagsOp) m.tags = mergeTags(tagsOp, m.tags);
+          m.updatedAt = now;
+        });
+        var m = mm.value;
+        st.state.meta = m;
+        if (Array.isArray(m.tags) && m.tags.length) st.state.tags = m.tags;
+        st.state.shardCount = m.shardCount;
+        // 送っている間に他のPCが書いた領域があれば読む
+        var stale = Object.keys(m.shardVersions).filter(function (i) { return !((st.state.versions[i] || 0) >= m.shardVersions[i]); });
+        await fetchShards(stale);
+        st.state.updatedAt = m.updatedAt; st.state.complete = true;
+        st.outbox = await cache.update(P + 'outbox', function (cur) { return (cur || []).filter(function (x) { return !done.has(x.op); }); });
+        await saveLocal([]);
+        return { pushed: batch.length, changed: pr.changed || stale.length > 0 };
+      }
+
+      return {
+        // PC に保存してある分を読む(通信なし)
+        open: async function () { await loadLocal(); return view(); },
+        view: view,
+        // 同期用ページの索引だけ読み、変わっていれば変わった領域だけ取り込む。full: すべて読み直す
+        pull: function (o) { return withLock(lockName, async function () { await loadLocal(); var r = await pullInner(o); r.view = view(); return r; }); },
+        // 編集を PC に保存して未送信キューに積む。ops: [{type:'put', item}] / [{type:'del', id}]
+        apply: async function (ops, tags) {
+          view();
+          // known: 編集した時点で同期用ページに既にあった項目か(後で他のPCが消していたら、編集は捨てる)
+          var add = (ops || []).map(function (o) {
+            var x = Object.assign({ op: rid() }, o);
+            if (x.type === 'put') x.known = st.where.has(x.item.id) || st.outbox.some(function (q) { return q.type === 'put' && q.known && q.item.id === x.item.id; });
+            return x;
+          });
+          if (tags) add.push({ op: rid(), type: 'tags', tags: tags.slice() });
+          if (!add.length) return view();
+          st.outbox = await cache.update(P + 'outbox', function (cur) { return (Array.isArray(cur) ? cur : []).concat(add); });
+          announce();
+          return view();
+        },
+        // 未送信キューを同期用ページへ送る
+        push: function () { return withLock(lockName, async function () { await loadLocal(); var r = await pushInner(); r.view = view(); return r; }); },
+        // 索引の一部だけ書き換える(iPhone取込の進み具合など。最終同期日時は変えない)
+        mutateMeta: function (fn) {
+          return withLock(lockName, async function () {
+            await loadLocal();
+            var out = await mutate(metaKey, fn);
+            st.state.meta = out.value; await saveLocal([]);
+            return out.result;
+          });
+        },
+        meta: function () { return st.state.meta || {}; },
+        pending: function () { return view().pending; },
+        usage: function () {
+          var used = 0; Object.keys(st.state.bytes).forEach(function (i) { used += st.state.bytes[i] || 0; });
+          return { used: used, total: shardCount() * LIMIT, shards: shardCount() };
+        },
+        onChange: function (cb) { listeners.push(cb); },
+        cacheKind: function () { return cache.kind; },
+        pageId: pageId
+      };
+    }
+    return { create: create, memCache: memCache, mergeTags: mergeTags, LIMIT: LIMIT, DEFAULT_SHARDS: DEFAULT_SHARDS };
+  })();
+  // END LC SYNC
+
 
   var TAG_PALETTE = [
     { accent: '#5B5BD6', chipBg: '#EEEDFC', chipText: '#4A46C4' },
@@ -270,6 +681,7 @@
     importI: '<svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path d="M8 2.5v7.5M5 7l3 3 3-3M3 12.5h10" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>',
     exportI: '<svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path d="M8 10V2.5M5 5.5l3-3 3 3M3 12.5h10" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>',
     edit: '<svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path d="M10.5 3 13 5.5 6 12.5H3.5V10z" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/></svg>',
+    sync: '<svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path d="M13 6.5A5 5 0 0 0 4 4.2L2.8 5.5M3 9.5a5 5 0 0 0 9 2.3l1.2-1.3M2.8 2.8v2.7h2.7M13.2 13.2v-2.7h-2.7" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>',
     trash: '<svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path d="M3 4.5h10M6.5 4.5V3h3v1.5M4.5 4.5l.6 8.5h5.8l.6-8.5" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>'
   };
 
@@ -291,6 +703,7 @@
       '<span class="lc-count"></span>' +
       '<div class="lc-toolbar-spacer"></div>' +
       '<div class="lc-toolbar-actions">' +
+        '<button class="lc-btn lc-btn-sync" title="PC間の同期">' + ICON.sync + '<span class="lc-sync-label">同期</span></button>' +
         '<button class="lc-btn lc-btn-bookmarklet" style="display:none">' + ICON.bookmark + '<span>ブックマークレット</span></button>' +
         '<button class="lc-btn lc-btn-relay" style="display:none">' + ICON.phone + '<span>iPhoneから取込</span></button>' +
         '<button class="lc-btn lc-btn-import" style="display:none">' + ICON.importI + '<span>インポート</span></button>' +
@@ -320,14 +733,19 @@
     btnImport: root.querySelector('.lc-btn-import'),
     btnRelay: root.querySelector('.lc-btn-relay'),
     btnExport: root.querySelector('.lc-btn-export'),
+    btnSync: root.querySelector('.lc-btn-sync'),
+    syncLabel: root.querySelector('.lc-sync-label'),
     overlay: modalOverlay,
     modal: modalOverlay.querySelector('.lc-modal')
   };
 
   var state = {
     pageId: null,
+    syncPageId: null,
     isOwner: false,
     store: null,
+    snap: new Map(),
+    tagsSnap: null,
     shown: 0,
     filtered: [],
     items: [],
@@ -459,27 +877,72 @@
     return Object.assign({}, item, { tags: item.category ? [item.category] : [] });
   }
 
-  // 変更した項目が入っている領域だけを保存する(16分割)。失敗したら最新を読み直して表示を戻す。
-  function persistAndRender(successMsg) {
-    setStatus('保存中...');
+  // 画面の一覧と前回の状態の差分を PC に保存(すぐ終わる) → 同期用ページへ送る(変わった領域だけ)
+  function takeSnap() {
+    state.snap = new Map(state.items.map(function (x) { return [x.id, JSON.stringify(x)]; }));
+    state.tagsSnap = JSON.stringify(state.tags);
+  }
+  function diffOps() {
+    var ops = [], seen = new Set();
+    state.items.forEach(function (x) {
+      seen.add(x.id);
+      if (state.snap.get(x.id) !== JSON.stringify(x)) ops.push({ type: 'put', item: x });
+    });
+    state.snap.forEach(function (_, id) { if (!seen.has(id)) ops.push({ type: 'del', id: id }); });
+    return ops;
+  }
+  async function commitLocal() {
+    var ops = diffOps(), tagsChanged = JSON.stringify(state.tags) !== state.tagsSnap;
+    if (!ops.length && !tagsChanged) return false;
+    await state.store.apply(ops, tagsChanged ? state.tags : null);
+    takeSnap();
+    return true;
+  }
+  function applyView(v) {
+    state.items = v.items.map(migrateItem);
+    state.tags = v.tags || DEFAULT_TAGS.slice();
+    takeSnap();
     renderTagFilterChips();
     render();
-    state.store.sync(state.items, state.tags).then(function () {
-      setStatus(successMsg || '保存しました');
+    renderSyncBadge();
+  }
+  var pushTimer = null, pushing = null;
+  // 未送信を送る。送っている間に他のPCの変更が届いたら表示を更新する
+  function pushNow() {
+    if (pushing) return pushing.then(function () { return pushNow(); });
+    clearTimeout(pushTimer);
+    if (!state.store.pending()) { renderSyncBadge(); return Promise.resolve({ pushed: 0 }); }
+    renderSyncBadge('sending');
+    pushing = state.store.push().then(function (r) {
+      pushing = null;
+      syncMode = 'idle';
+      if (r.changed) applyView(r.view); else renderSyncBadge();
+      return r;
+    }, function (e) {
+      pushing = null; renderSyncBadge('error', e.message);
+      // つながらないときは少し後にもう一度
+      if (e.offline) pushTimer = setTimeout(function () { pushNow().catch(function () {}); }, 60000);
+      throw e;
+    });
+    return pushing;
+  }
+  function persistAndRender(successMsg) {
+    renderTagFilterChips();
+    render();
+    commitLocal().then(function (changed) {
+      renderSyncBadge();
+      if (!changed) { setStatus(successMsg || '保存しました'); return; }
+      setStatus((successMsg || '保存しました') + '（同期中…）');
+      return pushNow().then(function () { setStatus(successMsg || '保存しました'); });
     }).catch(function (err) {
       console.error(err);
-      setStatus('保存に失敗しました: ' + err.message, true);
-      reloadFromStore();
+      if (/IndexedDB|transaction/i.test(err.message)) { setStatus('保存に失敗しました: ' + err.message, true); reloadFromStore(); return; }
+      setStatus((successMsg || '保存しました') + '。ただし同期できませんでした(PCに保存済み・あとで自動で送ります): ' + err.message, true);
     });
   }
 
   function reloadFromStore() {
-    return state.store.load().then(function (data) {
-      state.items = data.items.map(migrateItem);
-      state.tags = data.tags || DEFAULT_TAGS.slice();
-      renderTagFilterChips();
-      render();
-    });
+    return state.store.open().then(applyView);
   }
 
   // ==================================================================
@@ -878,7 +1341,11 @@
 
     // 4) 一覧に反映 → 変わった領域だけ保存 → 最後に取り込み地点を記録(途中で失敗しても次回やり直せる)
     var r = relayApply(state.items, state.tags, entries);
-    if (r.added || r.updated) { progress('Confluenceに保存中…'); await state.store.sync(state.items, state.tags); }
+    if (r.added || r.updated) {
+      progress('PCに保存して同期中…');
+      await commitLocal(); renderTagFilterChips(); render();
+      await pushNow();
+    }
     await state.store.mutateMeta(function (m) { m.relay = { source: source, cursor: head }; delete m.relayProcessed; });
     if (etag) lsSet(relayEtagKey(), JSON.stringify({ source: source, sha: head, etag: etag }));
     return r;
@@ -928,7 +1395,7 @@
       '<button class="btn btn-sm btn-outline-secondary lc-relay-close">閉じる</button><button class="btn btn-sm btn-primary lc-relay-run">保存して取り込む</button></div>');
     var modal = els.modal;
     var u = state.store.usage();
-    modal.querySelector('.lc-relay-usage').textContent = '保存領域の使用量: ' + Math.round(u.used / 1024) + ' / ' + Math.round(u.total / 1024) + ' KB（16個に分割）';
+    modal.querySelector('.lc-relay-usage').textContent = '同期用ページの使用量: ' + Math.round(u.used / 1024) + ' / ' + Math.round(u.total / 1024) + ' KB（' + u.shards + '個に分割）';
     var run = modal.querySelector('.lc-relay-run'), close = modal.querySelector('.lc-relay-close');
     close.addEventListener('click', closeModal);
     var forget = modal.querySelector('.lc-relay-forget');
@@ -973,59 +1440,239 @@
   els.btnImport.addEventListener('click', openImportModal);
   els.btnRelay.addEventListener('click', openRelayModal);
   els.btnExport.addEventListener('click', exportJson);
+  els.btnSync.addEventListener('click', openSyncModal);
 
   // ==================================================================
   // 初期化
   // ==================================================================
-  function init() {
+  // ---- PC間同期の表示 ----
+  function fmtTime(iso) {
+    if (!iso) return '—';
+    var d = new Date(iso); if (isNaN(d)) return '—';
+    return d.toLocaleString('ja-JP', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' });
+  }
+  var syncMode = 'idle', syncMsg = '';
+  function renderSyncBadge(mode, msg) {
+    if (mode !== undefined) { syncMode = mode; syncMsg = msg || ''; }
+    if (!state.store) return;
+    var pending = state.store.pending(), v = state.store.view();
+    var label = '同期', cls = '';
+    if (state.legacyView) { label = '旧データを表示中'; cls = 'is-warn'; }
+    else if (syncMode === 'checking') label = '同期を確認中…';
+    else if (syncMode === 'sending') label = '送信中…';
+    else if (syncMode === 'error') { label = pending ? '未送信 ' + pending + '件' : '同期できません'; cls = 'is-warn'; }
+    else if (pending) { label = '未送信 ' + pending + '件'; cls = 'is-warn'; }
+    else if (v.updatedAt) label = '同期済み ' + fmtTime(v.updatedAt);
+    els.syncLabel.textContent = label;
+    els.btnSync.className = 'lc-btn lc-btn-sync ' + cls;
+    els.btnSync.title = syncMode === 'error' && syncMsg ? syncMsg : 'PC間の同期（同期用ページ: ' + state.syncPageId + '）';
+  }
+
+  function propUrl(pageId, key) { return '/rest/api/content/' + encodeURIComponent(pageId) + '/property' + (key ? '/' + encodeURIComponent(key) : ''); }
+  async function propGet(pageId, key) {
+    var res = await fetch(propUrl(pageId, key), { headers: { Accept: 'application/json' }, credentials: 'same-origin', cache: 'no-store' });
+    if (res.status === 404) return null;
+    if (!res.ok) throw new Error('Confluence HTTP ' + res.status);
+    return res.json();
+  }
+  async function propSet(pageId, key, value) {
+    var cur = await propGet(pageId, key);
+    var body = cur ? { key: key, value: value, version: { number: cur.version.number + 1 } } : { key: key, value: value };
+    var res = await fetch(propUrl(pageId, cur ? key : ''), { method: cur ? 'PUT' : 'POST', credentials: 'same-origin', headers: { Accept: 'application/json', 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+    if (!res.ok) throw new Error('Confluence HTTP ' + res.status);
+  }
+  async function propDelete(pageId, key) {
+    var res = await fetch(propUrl(pageId, key), { method: 'DELETE', credentials: 'same-origin', headers: { Accept: 'application/json' } });
+    if (!res.ok && res.status !== 404) throw new Error('Confluence HTTP ' + res.status);
+  }
+  var POINTER_KEY = 'link-collector-sync';
+  // 追加用ポップアップが同期用ページを見つけられるように、本体ページに小さな目印を置く
+  async function ensurePointer() {
+    if (state.syncPageId === String(state.pageId)) return;
+    try {
+      var cur = await propGet(state.pageId, POINTER_KEY);
+      if (cur && cur.value && String(cur.value.syncPageId) === state.syncPageId && cur.value.key === CONFIG.PROPERTY_KEY) return;
+      await propSet(state.pageId, POINTER_KEY, { syncPageId: state.syncPageId, key: CONFIG.PROPERTY_KEY });
+    } catch (e) { console.warn('[link-collector] 目印の保存に失敗', e); }
+  }
+
+  // 本体ページに残っている旧データ(v3以前)を同期用ページへ移す(本人のみ・1回だけ)。旧データは消さない。
+  async function migrateMainPage() {
+    if (state.syncPageId === String(state.pageId)) return 0;
+    var meta = state.store.meta();
+    if (meta.migratedFrom && meta.migratedFrom[state.pageId]) return 0;
+    setStatus('本体ページの旧データを確認中...');
+    var legacy = LCStore.create(state.pageId, CONFIG.PROPERTY_KEY);
+    var d = await legacy.load();
+    var have = new Set(state.items.map(function (x) { return x.id; })), haveUrl = new Set(state.items.map(function (x) { return x.url; }));
+    var add = d.items.map(migrateItem).filter(function (x) { return x && x.id && !have.has(x.id) && !haveUrl.has(x.url); });
+    if (add.length) {
+      setStatus('本体ページの旧データ ' + add.length + '件を同期用ページへ移しています...');
+      await state.store.apply(add.map(function (x) { return { type: 'put', item: x }; }), d.tags ? LCSync.mergeTags(state.tags, d.tags) : null);
+      applyView(state.store.view());
+      await pushNow();
+    }
+    await state.store.mutateMeta(function (m) {
+      m.migratedFrom = m.migratedFrom || {};
+      m.migratedFrom[state.pageId] = { at: new Date().toISOString(), items: add.length };
+      if (!m.relay && d.meta && d.meta.relay) m.relay = d.meta.relay;
+      if (!m.relayProcessed && d.meta && d.meta.relayProcessed) m.relayProcessed = d.meta.relayProcessed;
+    });
+    return add.length;
+  }
+  // 同じページに v1 形式(索引に items を直接)が残っているときは分割へ移す
+  async function migrateInline() {
+    var m = state.store.meta();
+    if (!Array.isArray(m.items) || !m.items.length) return 0;
+    await state.store.apply(m.items.filter(function (x) { return x && x.id; }).map(function (x) { return { type: 'put', item: migrateItem(x) }; }), m.tags || m.categories || null);
+    await pushNow();
+    await state.store.mutateMeta(function (mm) { delete mm.items; if (!mm.tags && mm.categories) mm.tags = mm.categories; });
+    return m.items.length;
+  }
+
+  // 同期を確認して、変わっていれば表示を更新する(手動・自動共通)
+  async function syncNow(opts) {
+    renderSyncBadge('checking');
+    try {
+      var r = await state.store.pull(opts);
+      if (r.changed || (opts && opts.full)) applyView(r.view);
+      if (state.isOwner && state.store.pending()) await pushNow();
+      renderSyncBadge('idle');
+      return r;
+    } catch (e) { renderSyncBadge('error', e.message); throw e; }
+  }
+
+  function openSyncModal() {
+    var v = state.store.view(), u = state.store.usage(), meta = state.store.meta();
+    var separate = state.syncPageId !== String(state.pageId);
+    var migrated = separate && meta.migratedFrom && meta.migratedFrom[state.pageId];
+    var row = function (k, val) { return '<div class="lc-sync-row"><span>' + k + '</span><b>' + escapeHtml(val) + '</b></div>'; };
+    openModal('<div class="modal-header"><h6 class="modal-title mb-0">PC間の同期</h6></div>' +
+      '<div class="modal-body"><p class="small">一覧はこの PC の保存領域(IndexedDB)からすぐ表示し、同期用ページの「最終同期日時」がこの PC の記録と違うときだけ、変わった部分を読み込みます。</p>' +
+      '<div class="lc-sync-table">' +
+        row('同期用ページ', separate ? 'ID ' + state.syncPageId : 'このページ（ID ' + state.syncPageId + '）') +
+        row('最終同期日時', fmtTime(v.updatedAt)) +
+        row('最後に確認', fmtTime(v.lastCheckedAt)) +
+        row('未送信', v.pending + '件') +
+        row('この PC の保存先', state.store.cacheKind() === 'indexeddb' ? 'IndexedDB' : '一時保存（このタブのみ）') +
+        row('使用量', Math.round(u.used / 1024) + ' / ' + Math.round(u.total / 1024) + ' KB（' + u.shards + '個に分割）') +
+      '</div>' +
+      (syncMode === 'error' && syncMsg ? '<div class="small mt-2 lc-sync-err">' + escapeHtml(syncMsg) + '</div>' : '') +
+      (!separate && state.isOwner ? '<p class="small text-muted mt-2">件数が多いときは、埋め込みHTMLの SYNC_PAGE_ID に同期専用ページのIDを書くと、このページ自体が軽くなります。</p>' : '') +
+      '<div class="lc-sync-result small mt-2" role="status" style="white-space:pre-wrap"></div></div>' +
+      '<div class="modal-footer">' +
+        (migrated && state.isOwner ? '<button class="btn btn-sm btn-outline-danger lc-sync-cleanup me-auto">本体ページの旧データを削除</button>' : '') +
+        '<button class="btn btn-sm btn-outline-secondary lc-sync-full">すべて読み直す</button>' +
+        '<button class="btn btn-sm btn-outline-secondary lc-sync-close">閉じる</button>' +
+        '<button class="btn btn-sm btn-primary lc-sync-run">今すぐ同期</button></div>');
+    var modal = els.modal, out = modal.querySelector('.lc-sync-result');
+    modal.querySelector('.lc-sync-close').addEventListener('click', closeModal);
+    function go(opts, label) {
+      out.textContent = label;
+      syncNow(opts).then(function (r) {
+        out.textContent = r.empty ? '同期用ページにはまだデータがありません' : (r.pulled ? r.pulled + '個の領域を読み込みました' : '最新です（変更はありません）');
+      }, function (e) { out.textContent = '同期できませんでした: ' + e.message; });
+    }
+    modal.querySelector('.lc-sync-run').addEventListener('click', function () { go(null, '確認中…'); });
+    modal.querySelector('.lc-sync-full').addEventListener('click', function () { go({ full: true }, 'すべて読み直しています…'); });
+    var cleanup = modal.querySelector('.lc-sync-cleanup');
+    if (cleanup) cleanup.addEventListener('click', async function () {
+      if (!cleanup.dataset.armed) { cleanup.dataset.armed = '1'; cleanup.textContent = 'もう一度押すと削除（元に戻せません）'; out.textContent = '同期用ページに移した後の、本体ページ側の古い Content Property(link-collector-data と -00〜-15)を削除します。'; return; }
+      cleanup.disabled = true; out.textContent = '削除中…';
+      try {
+        var keys = [CONFIG.PROPERTY_KEY]; for (var i = 0; i < 16; i++) keys.push(CONFIG.PROPERTY_KEY + '-' + (i < 10 ? '0' : '') + i);
+        for (var k = 0; k < keys.length; k++) await propDelete(state.pageId, keys[k]);
+        out.textContent = '本体ページの旧データを削除しました。'; cleanup.remove();
+      } catch (e) { out.textContent = '削除に失敗しました: ' + e.message; cleanup.disabled = false; }
+    });
+  }
+
+  // iPhone(GitHub)からの取込は、表示と PC 間同期が終わってから少し後に
+  function scheduleRelay() {
+    setTimeout(function () {
+      var idle = window.requestIdleCallback || function (fn) { return setTimeout(fn, 0); };
+      idle(function () { relayAuto(); }, { timeout: 5000 });
+    }, Math.max(0, +CONFIG.RELAY_DELAY_MS || 0));
+  }
+
+  // ==================================================================
+  // 初期化
+  // ==================================================================
+  async function init() {
     state.pageId = getPageId();
     if (!state.pageId) {
       setStatus('ページIDを取得できませんでした。Confluenceページ内で表示してください。', true);
       return;
     }
+    state.pageId = String(state.pageId);
+    state.syncPageId = String(CONFIG.SYNC_PAGE_ID || state.pageId);
+    state.store = LCSync.create({ pageId: state.syncPageId, metaKey: CONFIG.PROPERTY_KEY, shards: CONFIG.SHARD_COUNT });
+    var userP = apiGetCurrentUser().catch(function () { return null; });
 
-    setStatus('読み込み中...');
+    // 1) この PC に保存してある一覧をすぐ表示(通信を待たない)
+    var local = null;
+    try { local = await state.store.open(); } catch (e) { console.warn('[link-collector]', e); }
+    if (local && local.hasData) { applyView(local); setStatus(''); }
+    else { setStatus('読み込み中...'); renderSyncBadge(); }
 
-    state.store = LCStore.create(state.pageId, CONFIG.PROPERTY_KEY);
-    Promise.all([
-      apiGetCurrentUser().catch(function () { return null; }),
-      state.store.load()
-    ]).then(async function (results) {
-      var user = results[0];
-      var data = results[1];
+    var user = await userP;
+    var isRealOwner = !!(user && user.name === CONFIG.OWNER_USERNAME);
+    state.isOwner = isRealOwner && !isAddDisabledHere();
+    updateRoleUI();
+    if (state.isOwner && state.items.length) render(); // 編集ボタンを出すため描き直す
+    if (isRealOwner && isAddDisabledHere()) setStatus('このページ(スペース/ドメイン/URL)では編集機能が無効化されています');
 
-      state.isOwner = !!(user && user.name === CONFIG.OWNER_USERNAME) && !isAddDisabledHere();
-      state.items = data.items.map(migrateItem);
-      state.tags = data.tags || DEFAULT_TAGS.slice();
+    var prefill = getBookmarkletPrefill();
+    if (prefill && state.isOwner) openAddModal(prefill);
+    else if (prefill) setStatus('ブックマークレットからの登録は本人のみ利用できます', true);
 
-      updateRoleUI();
-      renderTagFilterChips();
-      var isRealOwner = !!(user && user.name === CONFIG.OWNER_USERNAME);
-      if (isRealOwner && isAddDisabledHere()) {
-        setStatus('このページ(スペース/ドメイン/URL)では編集機能が無効化されています');
-      } else {
-        setStatus(state.items.length === 0 ? 'リンクがまだ登録されていません' : '');
+    // 2) 同期用ページの索引だけ確認 → 最終同期日時が違えば、変わった領域だけ読む
+    try {
+      renderSyncBadge('checking');
+      var r = await state.store.pull();
+      if (r.changed || !(local && local.hasData)) applyView(r.view);
+      var separate = state.syncPageId !== state.pageId;
+      if (state.isOwner) {
+        if (separate) {
+          var moved = await migrateMainPage();
+          if (moved) setStatus('本体ページの旧データ ' + moved + '件を同期用ページに移しました');
+          ensurePointer();
+        }
+        if (r.view.legacyInline) { var n = await migrateInline(); setStatus('旧形式の ' + n + '件を分割保存に移しました'); }
+        if (state.store.pending()) await pushNow();
+      } else if (separate && r.empty) {
+        // 本人がまだ移行していない: 本体ページの旧データを読み取り専用で表示
+        var d = await LCStore.create(state.pageId, CONFIG.PROPERTY_KEY).load();
+        if (d.items.length) {
+          state.legacyView = true;
+          state.items = d.items.map(migrateItem); state.tags = d.tags || DEFAULT_TAGS.slice();
+          renderTagFilterChips(); render();
+        }
       }
-      render();
+      renderSyncBadge('idle');
+      if (els.status.textContent === '読み込み中...') setStatus('');
+    } catch (e) {
+      console.error(e);
+      renderSyncBadge('error', e.message);
+      setStatus((state.items.length ? 'この PC に保存した内容を表示しています。' : '') + '同期を確認できませんでした: ' + e.message, true);
+    }
+    if (!state.items.length && !els.status.textContent) setStatus('リンクがまだ登録されていません');
 
-      // 旧形式(1つのContent Property)のデータは、本人が開いたときに16分割へ移す
-      if (state.isOwner && state.store.needsMigration()) {
-        try { setStatus('保存形式を16分割に移行中...'); await state.store.migrate(); setStatus('保存形式を16分割に移行しました'); }
-        catch (e) { setStatus('保存形式の移行に失敗しました: ' + e.message, true); return; }
-      }
-
-      var prefill = getBookmarkletPrefill();
-      if (prefill && state.isOwner) {
-        openAddModal(prefill);
-      } else if (prefill && !state.isOwner) {
-        setStatus('ブックマークレットからの登録は本人のみ利用できます', true);
-      } else {
-        relayAuto();
-      }
-    }).catch(function (err) {
-      setStatus('読み込みに失敗しました: ' + err.message, true);
-      console.error(err);
+    // 同じ PC の別タブ(追加用ポップアップ等)で変わったら表示を更新
+    var reloadTimer = null;
+    state.store.onChange(function () {
+      clearTimeout(reloadTimer);
+      reloadTimer = setTimeout(function () { if (!pushing && !state.legacyView) reloadFromStore().catch(function () {}); }, 300);
     });
+    // タブに戻ってきたとき、前回の確認から5分以上たっていれば確認する
+    document.addEventListener('visibilitychange', function () {
+      if (document.visibilityState !== 'visible' || state.legacyView) return;
+      var last = Date.parse(state.store.view().lastCheckedAt || 0) || 0;
+      if (Date.now() - last > 5 * 60 * 1000) syncNow().catch(function () {});
+    });
+
+    // 3) iPhone からの取込は後で
+    if (!prefill) scheduleRelay();
   }
 
   // デザイン: BIZ UDPゴシック / 白いカードと細い罫線 / タグは色の点で識別 / 主要操作だけインディゴ
@@ -1045,6 +1692,11 @@
       '.lc-toolbar-spacer { flex:1 1 auto; }',
       '.lc-count { font-size:12px; color:var(--lc-muted); white-space:nowrap; font-variant-numeric:tabular-nums; }',
       '.lc-toolbar-actions { display:flex; gap:6px; flex-wrap:wrap; }',
+      '.lc-btn.lc-btn-sync.is-warn, .lc-btn.lc-btn-sync.is-warn:hover { color:#A66300; border-color:#F0D3A8; background:#FFF8EE; }',
+      '.lc-sync-table { display:grid; gap:2px; border:1px solid var(--lc-line); border-radius:12px; padding:8px 12px; font-size:12.5px; }',
+      '.lc-sync-row { display:flex; justify-content:space-between; gap:12px; padding:3px 0; }',
+      '.lc-sync-row span { color:var(--lc-muted); } .lc-sync-row b { font-weight:700; color:var(--lc-ink); text-align:right; }',
+      '.lc-sync-err { color:var(--lc-danger); }',
       '.lc-btn { display:inline-flex; align-items:center; gap:6px; height:36px; padding:0 12px; border-radius:10px; border:1px solid var(--lc-line); background:var(--lc-surface); font-size:12.5px; font-weight:400; cursor:pointer; color:var(--lc-text); transition:background .15s, border-color .15s, color .15s; }',
       '.lc-btn svg { flex:none; color:var(--lc-muted); }',
       '.lc-btn:hover { border-color:var(--lc-line-strong); color:var(--lc-ink); }',

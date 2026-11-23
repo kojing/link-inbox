@@ -1,7 +1,11 @@
 // Minimal fake of Confluence Server content-property REST endpoints, enforcing 32KB per property.
+// opts.perPage: ページごとに別の保存領域(同期用ページと本体ページを分けるテスト用)
+// opts.fail(method, pageId, key): 'offline' か HTTPステータスを返すとその要求を失敗させる
 function makeConfluence(opts = {}) {
-  const props = new Map(); // key -> {value, version}
-  const stats = { get: 0, list: 0, put: 0, post: 0, conflict: 0, maxBytes: 0 };
+  const pages = new Map();
+  const page = (id) => { const k = opts.perPage ? String(id) : '*'; if (!pages.has(k)) pages.set(k, new Map()); return pages.get(k); };
+  const props = page(opts.defaultPage || '100'); // key -> {value, version}
+  const stats = { get: 0, list: 0, put: 0, post: 0, del: 0, conflict: 0, maxBytes: 0, log: [] };
   const LIMIT = opts.limit ?? 32768;
   const enc = (v) => new TextEncoder().encode(JSON.stringify(v)).length;
   const json = (status, body) => ({ ok: status >= 200 && status < 300, status, json: async () => body, text: async () => JSON.stringify(body) });
@@ -11,6 +15,10 @@ function makeConfluence(opts = {}) {
     if (!m) return json(404, {});
     const key = m[2] ? decodeURIComponent(m[2].slice(1)) : null;
     const method = init.method || 'GET';
+    const props = page(m[1]);
+    stats.log.push(method + ' ' + m[1] + ' ' + (key || '(list)'));
+    if (opts.fail) { const f = opts.fail(method, m[1], key); if (f === 'offline') throw new TypeError('Failed to fetch'); if (f) return json(f, { message: 'injected' }); }
+    if (method === 'DELETE') { stats.del++; return props.delete(key) ? json(204, {}) : json(404, {}); }
     if (method === 'GET' && !key) {
       stats.list++;
       if (opts.noList) return json(500, {});
@@ -36,6 +44,6 @@ function makeConfluence(opts = {}) {
     }
     return json(405, {});
   }
-  return { fetch, props, stats, enc };
+  return { fetch, props, page, stats, enc };
 }
 module.exports = { makeConfluence };

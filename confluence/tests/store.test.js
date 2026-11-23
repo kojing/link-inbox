@@ -1,11 +1,10 @@
 const fs = require('fs'), assert = require('assert');
 const { makeConfluence } = require('./fakecf');
 const path = require('path');
-// 保存処理(LCStore)は本体とポップアップに同じものが入っている。両方から切り出して一致を確認し、本体側でテストする。
-const block = (file) => { const s = fs.readFileSync(path.join(__dirname, '..', file), 'utf8'); return s.slice(s.indexOf('// BEGIN LC STORE'), s.indexOf('// END LC STORE')); };
-const mainStore = block('link-collector.js'), qaStore = block('link-collector-quick-add.js');
-assert(mainStore.length > 1000, 'store block not found');
-assert.strictEqual(mainStore, qaStore, '本体とポップアップのLCStoreが食い違っています');
+// v3.1 までの保存形式(LCStore)。v4 では本体ページに残っている旧データの読み込み・移行にだけ使う。
+const block = (file) => { const s = fs.readFileSync(path.join(__dirname, '..', file), 'utf8'); return s.slice(s.indexOf('// BEGIN LEGACY STORE'), s.indexOf('// END LEGACY STORE')); };
+const mainStore = block('link-collector.js');
+assert(mainStore.length > 1000, 'legacy store block not found');
 const LCStore = new Function(mainStore + '; return LCStore;')();
 const notion = Array.from({ length: 120 }, (_, i) => ({ title: 'サンプルのリンク ' + i + '（テスト用の日本語タイトル）', url: 'https://example.com/notion/' + i, tags: ['UI/モーション参考'], description: '説明文のテキスト' }));
 let n = 0; const mk = (x) => ({ id: 'l' + (n++).toString(36) + 'abcdef', title: x.title, url: x.url, tags: x.tags, description: x.description || '', createdAt: new Date(1.7e12 + n * 1000).toISOString() });
