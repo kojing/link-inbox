@@ -5,7 +5,7 @@ const path = require('path');
 const block = (file) => { const s = fs.readFileSync(path.join(__dirname, '..', file), 'utf8'); return s.slice(s.indexOf('// BEGIN LEGACY STORE'), s.indexOf('// END LEGACY STORE')); };
 const mainStore = block('link-collector.js');
 assert(mainStore.length > 1000, 'legacy store block not found');
-const LCStore = new Function(mainStore + '; return LCStore;')();
+const LCStore = new Function('var CTX = "";' + mainStore + '; return LCStore;')();
 const notion = Array.from({ length: 120 }, (_, i) => ({ title: 'サンプルのリンク ' + i + '（テスト用の日本語タイトル）', url: 'https://example.com/notion/' + i, tags: ['UI/モーション参考'], description: '説明文のテキスト' }));
 let n = 0; const mk = (x) => ({ id: 'l' + (n++).toString(36) + 'abcdef', title: x.title, url: x.url, tags: x.tags, description: x.description || '', createdAt: new Date(1.7e12 + n * 1000).toISOString() });
 (async () => {

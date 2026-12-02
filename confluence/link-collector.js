@@ -1,5 +1,5 @@
 /*!
- * リンク集 for Confluence (Server / Data Center) — 本体 v4.0.0
+ * リンク集 for Confluence (Server / Data Center) — 本体 v4.0.1
  *
  * 使い方: このファイルをConfluenceのページに添付し、link-collector.embed.html の内容を
  *         本体ページの HTML マクロに貼る。設定は埋め込みHTML側に書くので、このファイルは編集不要。
@@ -30,7 +30,7 @@
     '要確認'
   ];
 
-  var VERSION = '4.0.0';
+  var VERSION = '4.0.1';
   // 設定は埋め込みHTML側の window.LINK_COLLECTOR_CONFIG に書く(このファイルは全ページ共通・編集不要)
   var CONFIG = {
     OWNER_USERNAME: '',                  // 自分のConfluenceユーザー名(一致する人だけ編集UIを表示)
@@ -48,6 +48,25 @@
   Object.keys(CONFIG).forEach(function (k) { if (USER_CONFIG[k] !== undefined) CONFIG[k] = USER_CONFIG[k]; });
   window.LinkCollector = { version: VERSION };
 
+  // Confluence が /confluence などのパスの下にある環境でも REST を呼べるように
+  var CTX = (function () {
+    try { if (window.AJS && typeof AJS.contextPath === 'function') return AJS.contextPath() || ''; } catch (e) {}
+    var m = document.querySelector('meta[name="ajs-context-path"]');
+    return (m && m.getAttribute('content')) || '';
+  })();
+  // 本人判定: Server/DC の /rest/api/user/current は username / userKey を返す(name は無い版がある)
+  function userIds(u) {
+    return u ? [u.username, u.name, u.userKey, u.accountId].filter(Boolean).map(function (x) { return String(x).trim().toLowerCase(); }) : [];
+  }
+  function isOwnerUser(u) {
+    var want = String(CONFIG.OWNER_USERNAME || '').trim().toLowerCase();
+    return !!want && userIds(u).indexOf(want) >= 0;
+  }
+  function userLabel(u) {
+    if (!u || u.type === 'anonymous') return '未ログイン';
+    return (u.username || u.name || u.userKey || '?') + (u.displayName ? '（' + u.displayName + '）' : '');
+  }
+
   // BEGIN LEGACY STORE (v3.1 までの保存形式。本体ページに残っている旧データを読む/移すときだけ使う)
   // リンク本体を16個のContent Property(<KEY>-00〜-15)に分けて保存する。<KEY>本体はタグと取込状況だけの小さな索引。
   var LCStore = (function () {
@@ -55,7 +74,7 @@
     function size(v) { return new TextEncoder().encode(JSON.stringify(v)).length; }
     function create(pageId, metaKey, fetchImpl) {
       var f = fetchImpl || window.fetch.bind(window);
-      var base = '/rest/api/content/' + encodeURIComponent(pageId) + '/property';
+      var base = CTX + '/rest/api/content/' + encodeURIComponent(pageId) + '/property';
       var st = { meta: {}, shardBytes: [], shardOf: new Map(), snap: new Map(), tagsSnap: null, legacy: null };
       function key(i) { return metaKey + '-' + (i < 10 ? '0' : '') + i; }
 
@@ -864,7 +883,7 @@
   // Confluence API
   // ==================================================================
   function apiGetCurrentUser() {
-    return fetch('/rest/api/user/current', { headers: { Accept: 'application/json' }, credentials: 'same-origin' })
+    return fetch(CTX + '/rest/api/user/current', { headers: { Accept: 'application/json' }, credentials: 'same-origin' })
       .then(function (res) {
         if (!res.ok) throw new Error('user fetch failed: ' + res.status);
         return res.json();
@@ -1251,7 +1270,22 @@
   function relayEtagKey() { return 'lc-relay-etag:' + state.pageId; }
   function lsGet(k) { try { return localStorage.getItem(k); } catch (_) { return null; } }
   function lsSet(k, v) { try { if (v == null) localStorage.removeItem(k); else localStorage.setItem(k, v); } catch (_) {} }
-  function relaySettings() { try { return JSON.parse(lsGet(relaySettingsKey()) || '{}'); } catch (_) { return {}; } }
+  function shareRelayConfig(c) {
+    if (!state.isOwner || !c || !c.owner) return;
+    var cfg = { owner: c.owner, repo: c.repo, branch: c.branch, auto: !!c.auto, public: !!c.public };
+    if (JSON.stringify(state.store.meta().relayConfig) === JSON.stringify(cfg)) return;
+    state.store.mutateMeta(function (m) {
+      if (JSON.stringify(m.relayConfig) === JSON.stringify(cfg)) return { changed: false };
+      m.relayConfig = cfg;
+    }).catch(function (e) { console.warn('[link-collector] 取込設定を同期用ページに保存できませんでした', e); });
+  }
+  // 取込設定(トークン以外)は同期用ページにも置き、別の PC でも同じ設定で取り込めるようにする
+  function relaySettings() {
+    var local = null; try { local = JSON.parse(lsGet(relaySettingsKey()) || 'null'); } catch (_) {}
+    if (local && local.owner) return local;
+    var shared = state.store && state.store.meta().relayConfig;
+    return shared && shared.owner ? Object.assign({}, shared) : (local || {});
+  }
 
   async function relayRequest(url, token, extra) {
     var headers = { Accept: 'application/vnd.github+json', 'X-GitHub-Api-Version': '2022-11-28' };
@@ -1364,7 +1398,9 @@
   // ページを開いたときの自動取込(本人・自動取込オン・設定済みのときだけ)
   async function relayAuto() {
     var s = relaySettings();
-    if (!state.isOwner || !s.auto || !s.owner || relayBusy) return;
+    if (!state.isOwner || !s.owner) return;
+    shareRelayConfig(s);
+    if (!s.auto || relayBusy) return;
     var token = s.public ? '' : lsGet(relayTokenKey());
     if (!s.public && !token) return;
     relayBusy = true;
@@ -1414,6 +1450,7 @@
       buttons.forEach(function (b) { b.disabled = true; });
       try {
         lsSet(relaySettingsKey(), JSON.stringify(c));
+        shareRelayConfig(c);
         if (c.auto && typed) lsSet(relayTokenKey(), typed);
         if (!c.auto) lsSet(relayTokenKey(), null);
         var r = await relayRun(c, token, function (msg) { result.textContent = msg; });
@@ -1468,7 +1505,7 @@
     els.btnSync.title = syncMode === 'error' && syncMsg ? syncMsg : 'PC間の同期（同期用ページ: ' + state.syncPageId + '）';
   }
 
-  function propUrl(pageId, key) { return '/rest/api/content/' + encodeURIComponent(pageId) + '/property' + (key ? '/' + encodeURIComponent(key) : ''); }
+  function propUrl(pageId, key) { return CTX + '/rest/api/content/' + encodeURIComponent(pageId) + '/property' + (key ? '/' + encodeURIComponent(key) : ''); }
   async function propGet(pageId, key) {
     var res = await fetch(propUrl(pageId, key), { headers: { Accept: 'application/json' }, credentials: 'same-origin', cache: 'no-store' });
     if (res.status === 404) return null;
@@ -1556,6 +1593,8 @@
         row('未送信', v.pending + '件') +
         row('この PC の保存先', state.store.cacheKind() === 'indexeddb' ? 'IndexedDB' : '一時保存（このタブのみ）') +
         row('使用量', Math.round(u.used / 1024) + ' / ' + Math.round(u.total / 1024) + ' KB（' + u.shards + '個に分割）') +
+        row('ログイン中', userLabel(state.user) + (state.isOwner ? '（本人）' : '（閲覧のみ）')) +
+        row('iPhoneからの取込', relayStateLabel()) +
       '</div>' +
       (syncMode === 'error' && syncMsg ? '<div class="small mt-2 lc-sync-err">' + escapeHtml(syncMsg) + '</div>' : '') +
       (!separate && state.isOwner ? '<p class="small text-muted mt-2">件数が多いときは、埋め込みHTMLの SYNC_PAGE_ID に同期専用ページのIDを書くと、このページ自体が軽くなります。</p>' : '') +
@@ -1569,9 +1608,12 @@
     modal.querySelector('.lc-sync-close').addEventListener('click', closeModal);
     function go(opts, label) {
       out.textContent = label;
+      var lines = [];
       syncNow(opts).then(function (r) {
-        out.textContent = r.empty ? '同期用ページにはまだデータがありません' : (r.pulled ? r.pulled + '個の領域を読み込みました' : '最新です（変更はありません）');
-      }, function (e) { out.textContent = '同期できませんでした: ' + e.message; });
+        lines.push('PC間: ' + (r.empty ? '同期用ページにはまだデータがありません' : (r.pulled ? r.pulled + '個の領域を読み込みました' : '最新です（変更はありません）')));
+      }, function (e) { lines.push('PC間: 同期できませんでした: ' + e.message); })
+        .then(function () { out.textContent = lines.join('\n') + '\niPhone: 確認中…'; return relayNow(); })
+        .then(function (msg) { lines.push('iPhone: ' + msg); out.textContent = lines.join('\n'); });
     }
     modal.querySelector('.lc-sync-run').addEventListener('click', function () { go(null, '確認中…'); });
     modal.querySelector('.lc-sync-full').addEventListener('click', function () { go({ full: true }, 'すべて読み直しています…'); });
@@ -1585,6 +1627,29 @@
         out.textContent = '本体ページの旧データを削除しました。'; cleanup.remove();
       } catch (e) { out.textContent = '削除に失敗しました: ' + e.message; cleanup.disabled = false; }
     });
+  }
+
+  function relayStateLabel() {
+    var s = relaySettings();
+    if (!state.isOwner) return '本人(' + (CONFIG.OWNER_USERNAME || '未設定') + ')のときだけ';
+    if (!s.owner) return '未設定';
+    return s.owner + '/' + (s.repo || 'link-inbox') + (s.auto ? '・自動' : '・手動');
+  }
+  // 「今すぐ同期」から: 自動取込がオフでも、設定済みなら iPhone の新着も取り込む
+  async function relayNow() {
+    var s = relaySettings();
+    if (!state.isOwner) return CONFIG.OWNER_USERNAME ? '本人(' + CONFIG.OWNER_USERNAME + ')でログインしたときだけ取り込みます（ログイン中: ' + userLabel(state.user) + '）' : '埋め込みHTMLの OWNER_USERNAME が空です';
+    if (!s.owner) return '未設定です。ツールバーの「iPhoneから取込」で設定してください';
+    var token = s.public ? '' : lsGet(relayTokenKey());
+    if (!s.public && !token) return 'トークンが保存されていません（公開リポジトリなら「公開リポジトリ（トークン不要）」にチェック）';
+    if (relayBusy) return '取込中です';
+    relayBusy = true;
+    try {
+      var r = await relayRun(s, token, function (msg) { setStatus(msg); });
+      if (r.added || r.updated) { renderTagFilterChips(); render(); }
+      var msg = relaySummary(r); setStatus(msg); return msg;
+    } catch (e) { setStatus('iPhoneからの取込に失敗しました: ' + e.message, true); return '失敗: ' + e.message; }
+    finally { relayBusy = false; }
   }
 
   // iPhone(GitHub)からの取込は、表示と PC 間同期が終わってから少し後に
@@ -1606,7 +1671,7 @@
     }
     state.pageId = String(state.pageId);
     state.syncPageId = String(CONFIG.SYNC_PAGE_ID || state.pageId);
-    state.store = LCSync.create({ pageId: state.syncPageId, metaKey: CONFIG.PROPERTY_KEY, shards: CONFIG.SHARD_COUNT });
+    state.store = LCSync.create({ pageId: state.syncPageId, metaKey: CONFIG.PROPERTY_KEY, shards: CONFIG.SHARD_COUNT, contextPath: CTX });
     var userP = apiGetCurrentUser().catch(function () { return null; });
 
     // 1) この PC に保存してある一覧をすぐ表示(通信を待たない)
@@ -1616,7 +1681,9 @@
     else { setStatus('読み込み中...'); renderSyncBadge(); }
 
     var user = await userP;
-    var isRealOwner = !!(user && user.name === CONFIG.OWNER_USERNAME);
+    state.user = user;
+    var isRealOwner = isOwnerUser(user);
+    if (!isRealOwner && CONFIG.OWNER_USERNAME) console.info('[link-collector] 閲覧モード: ログイン中 ' + userLabel(user) + ' / OWNER_USERNAME ' + CONFIG.OWNER_USERNAME);
     state.isOwner = isRealOwner && !isAddDisabledHere();
     updateRoleUI();
     if (state.isOwner && state.items.length) render(); // 編集ボタンを出すため描き直す

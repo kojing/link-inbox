@@ -1,5 +1,5 @@
 /*!
- * リンク集 for Confluence — 追加用ポップアップ v4.0.0
+ * リンク集 for Confluence — 追加用ポップアップ v4.0.1
  *
  * ブックマークレットから開く「追加だけ」の軽い画面。設定した TARGETS のうち enabled のものすべてに同時追加する。
  * 使い方: このファイルを添付し、link-collector-quick-add.embed.html の内容を追加用ページの HTML マクロに貼る。
@@ -14,18 +14,38 @@
     'デザインシステム・思考法', 'AIツール', 'ゲーム/アニメ', '個人メモ', '映画', '要確認'
   ];
 
-  var VERSION = '4.0.0';
+  var VERSION = '4.0.1';
   // 設定は埋め込みHTML側の window.LINK_COLLECTOR_QUICKADD_CONFIG に書く
   var CONFIG = {
     TARGETS: [],                         // 追加先 [{ id: '本体ページID', label: '表示名', enabled: true, syncPageId: '(任意)同期用ページID' }]
     OWNER_USERNAME: '',                  // 本体と同じユーザー名
     PROPERTY_KEY: 'link-collector-data', // 本体と同じキー(変更しない)
     SHARD_COUNT: 32,                     // 本体と同じ分割数
+    FULLSCREEN: true,                    // Confluence のヘッダー・サイドバーを隠して全面表示
     ROOT_ID: 'link-quickadd-root'
   };
   var USER_CONFIG = window.LINK_COLLECTOR_QUICKADD_CONFIG || {};
   Object.keys(CONFIG).forEach(function (k) { if (USER_CONFIG[k] !== undefined) CONFIG[k] = USER_CONFIG[k]; });
   window.LinkCollectorQuickAdd = { version: VERSION };
+
+  // Confluence が /confluence などのパスの下にある環境でも REST を呼べるように
+  var CTX = (function () {
+    try { if (window.AJS && typeof AJS.contextPath === 'function') return AJS.contextPath() || ''; } catch (e) {}
+    var m = document.querySelector('meta[name="ajs-context-path"]');
+    return (m && m.getAttribute('content')) || '';
+  })();
+  // 本人判定: Server/DC の /rest/api/user/current は username / userKey を返す(name は無い版がある)
+  function userIds(u) {
+    return u ? [u.username, u.name, u.userKey, u.accountId].filter(Boolean).map(function (x) { return String(x).trim().toLowerCase(); }) : [];
+  }
+  function isOwnerUser(u) {
+    var want = String(CONFIG.OWNER_USERNAME || '').trim().toLowerCase();
+    return !!want && userIds(u).indexOf(want) >= 0;
+  }
+  function userLabel(u) {
+    if (!u || u.type === 'anonymous') return '未ログイン';
+    return (u.username || u.name || u.userKey || '?') + (u.displayName ? '（' + u.displayName + '）' : '');
+  }
 
   // BEGIN LC SYNC (link-collector.js と link-collector-quick-add.js で同じ内容)
   // 表示は PC の IndexedDB から。Confluence(同期用ページの Content Property)とは差分だけやり取りする。
@@ -444,6 +464,12 @@
   if (!hostEl) { if (window.console) console.warn('[link-collector] #' + CONFIG.ROOT_ID + ' が見つかりません'); return; }
   if (hostEl.shadowRoot) return;
   hostEl.setAttribute('data-bs-theme', 'light');
+  // Confluence のヘッダーやサイドバーの上に全面で重ねて表示する(ポップアップ用)
+  if (CONFIG.FULLSCREEN !== false) {
+    hostEl.style.cssText = 'position:fixed;inset:0;z-index:2147483000;overflow:auto;background:#F5F6F8;margin:0;';
+    document.documentElement.style.overflow = 'hidden';
+    try { document.title = 'リンク集に追加'; } catch (e) {}
+  }
   var root = hostEl.attachShadow({ mode: 'open' });
 
   var styleEl = document.createElement('style');
@@ -510,13 +536,13 @@
   }
 
   function apiGetCurrentUser() {
-    return fetch('/rest/api/user/current', { headers: { Accept: 'application/json' }, credentials: 'same-origin' })
+    return fetch(CTX + '/rest/api/user/current', { headers: { Accept: 'application/json' }, credentials: 'same-origin' })
       .then(function (res) { if (!res.ok) throw new Error('user fetch failed'); return res.json(); });
   }
 
   // 設定ミス検知用: pageIdが実際に指すページのタイトル/スペースを取得する
   function apiGetPageInfo(pageId) {
-    return fetch('/rest/api/content/' + pageId + '?expand=space', {
+    return fetch(CTX + '/rest/api/content/' + pageId + '?expand=space', {
       headers: { Accept: 'application/json' }, credentials: 'same-origin'
     }).then(function (res) {
       if (!res.ok) return null;
@@ -636,7 +662,7 @@
   // 本体ページが同期用ページを別にしているときは、本体ページの目印(link-collector-sync)に書いてある
   function resolveSyncPage(t) {
     if (t.syncPageId) return Promise.resolve({ pageId: String(t.syncPageId), key: CONFIG.PROPERTY_KEY });
-    return fetch('/rest/api/content/' + encodeURIComponent(t.id) + '/property/link-collector-sync', { headers: { Accept: 'application/json' }, credentials: 'same-origin', cache: 'no-store' })
+    return fetch(CTX + '/rest/api/content/' + encodeURIComponent(t.id) + '/property/link-collector-sync', { headers: { Accept: 'application/json' }, credentials: 'same-origin', cache: 'no-store' })
       .then(function (res) { return res.ok ? res.json() : null; })
       .catch(function () { return null; })
       .then(function (d) {
@@ -665,9 +691,17 @@
 
     setStatus('読み込み中...');
 
-    apiGetCurrentUser().catch(function () { return null; }).then(function (user) {
-      if (!user || user.name !== CONFIG.OWNER_USERNAME) {
-        setStatus('このページは本人のみ利用できます。', true);
+    apiGetCurrentUser().catch(function (e) { console.warn('[link-quickadd]', e); return null; }).then(function (user) {
+      if (!user || user.type === 'anonymous') {
+        setStatus('Confluence のログイン情報を取得できませんでした。ログインしてから開き直してください。', true);
+        return;
+      }
+      if (!CONFIG.OWNER_USERNAME) {
+        setStatus('埋め込みHTMLの OWNER_USERNAME が空です。自分のユーザー名（' + userLabel(user) + '）を書いてください。', true);
+        return;
+      }
+      if (!isOwnerUser(user)) {
+        setStatus('このページは本人のみ利用できます（ログイン中: ' + userLabel(user) + ' / 設定: ' + CONFIG.OWNER_USERNAME + '）。', true);
         return;
       }
 
@@ -697,7 +731,7 @@
         // 同期用ページを決めて PC の保存領域を開き、変わった分だけ確認する(重複チェック用)
         return Promise.all(validTargets.map(function (t) {
           return resolveSyncPage(t).then(function (sync) {
-            var store = LCSync.create({ pageId: sync.pageId, metaKey: sync.key, shards: CONFIG.SHARD_COUNT });
+            var store = LCSync.create({ pageId: sync.pageId, metaKey: sync.key, shards: CONFIG.SHARD_COUNT, contextPath: CTX });
             return store.open().then(function () {
               return store.pull().then(function (r) { return r.view; }, function (e) { console.warn('[link-quickadd]', e); return store.view(); });
             }).then(function (view) { return { store: store, view: view }; });
@@ -728,7 +762,7 @@
   function CSS_TEXT() {
     return [
       ':host { --qa-font:"BIZ UDPGothic","BIZ UDPゴシック","Hiragino Sans","Hiragino Kaku Gothic ProN","Yu Gothic UI","Meiryo",sans-serif; --qa-canvas:#F5F6F8; --qa-line:#E4E6EB; --qa-line-strong:#CDD1D9; --qa-ink:#15171C; --qa-text:#2A2D34; --qa-muted:#6B7080; --qa-faint:#9AA0AE; --qa-accent:#5B5BD6; --qa-accent-ink:#4744C2; --qa-accent-soft:#EEEEFD; --qa-danger:#C2372B; all:initial; }',
-      '.qa-app { display:block; font-family:var(--qa-font); font-feature-settings:"palt" 1; letter-spacing:.01em; -webkit-font-smoothing:antialiased; background:#fff; color:var(--qa-text); padding:22px 20px; max-width:440px; box-sizing:border-box; font-size:13px; line-height:1.6; }',
+      '.qa-app { margin:0 auto; display:block; font-family:var(--qa-font); font-feature-settings:"palt" 1; letter-spacing:.01em; -webkit-font-smoothing:antialiased; background:#fff; color:var(--qa-text); padding:22px 20px; max-width:440px; box-sizing:border-box; font-size:13px; line-height:1.6; }',
       '.qa-app * { box-sizing:border-box; font-family:inherit; }',
       '.qa-header { display:flex; align-items:center; gap:10px; font-size:17px; font-weight:700; color:var(--qa-ink); margin-bottom:14px; }',
       '.qa-mark { width:28px; height:28px; border-radius:9px; background:var(--qa-accent); position:relative; flex:none; }',
