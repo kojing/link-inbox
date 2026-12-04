@@ -1,5 +1,5 @@
 /*!
- * リンク集 for Confluence (Server / Data Center) — 本体 v4.2.0
+ * リンク集 for Confluence (Server / Data Center) — 本体 v4.2.1
  *
  * 使い方: このファイルをConfluenceのページに添付し、link-collector.embed.html の内容を
  *         本体ページの HTML マクロに貼る。設定は埋め込みHTML側に書くので、このファイルは編集不要。
@@ -30,7 +30,7 @@
     '要確認'
   ];
 
-  var VERSION = '4.2.0';
+  var VERSION = '4.2.1';
   // 設定は埋め込みHTML側の window.LINK_COLLECTOR_CONFIG に書く(このファイルは全ページ共通・編集不要)
   var CONFIG = {
     OWNER_USERNAME: '',                  // 自分のConfluenceユーザー名(一致する人だけ編集UIを表示)
@@ -815,6 +815,26 @@
     var domain = getDomain(url);
     return domain ? 'https://www.google.com/s2/favicons?domain=' + encodeURIComponent(domain) + '&sz=64' : null;
   }
+  // サイトのアイコン。Google → DuckDuckGo の順に探し、どちらも無い(または社内から読めない)ときは
+  // ドメインの頭文字と色で作ったタイルを出す。Google が返す「地球儀」の代用アイコンは使わない。
+  function faviconHtml(url, size) {
+    var domain = (getDomain(url) || '').replace(/^www\./, '');
+    var label = domain.split('.').filter(function (x) { return x && !/^(m|mobile|blog|docs|help|en|ja|jp|www2?)$/.test(x); })[0] || domain;
+    var letter = (label.match(/[a-z0-9]/i) || ['?'])[0].toUpperCase();
+    var n = 0; for (var i = 0; i < domain.length; i++) n = (n * 31 + domain.charCodeAt(i)) >>> 0;
+    var src = getFaviconUrl(url);
+    return '<span class="lc-fav lc-fav-' + size + '" style="--h:' + (n % 360) + '" data-l="' + escapeHtml(letter) + '" aria-hidden="true">' +
+      (src ? '<img class="lc-fav-img" src="' + escapeHtml(src) + '" data-d="' + escapeHtml(domain) + '" data-step="0" alt="" loading="lazy" referrerpolicy="no-referrer">' : '') + '</span>';
+  }
+  function faviconSettled(img, ok) {
+    var step = +img.getAttribute('data-step') || 0;
+    // Google の代用アイコンは 16px。64px を頼んで 32px 未満なら、次の候補で確かめる(本物の16pxアイコンは次で拾える)
+    if (ok && !(step === 0 && img.naturalWidth && img.naturalWidth < 32)) { img.classList.add('is-ok'); return; }
+    img.classList.remove('is-ok');
+    img.setAttribute('data-step', step + 1);
+    if (step === 0) img.src = 'https://icons.duckduckgo.com/ip3/' + encodeURIComponent(img.getAttribute('data-d')) + '.ico';
+    else img.remove(); // 頭文字のタイルが見える
+  }
 
   // サムネイルの優先順位: 手動選択(ブックマークレット由来) > YouTube > GitHub > (無ければプレースホルダー+favicon)
   function resolveThumbnail(item) {
@@ -1041,16 +1061,22 @@
     if (edit) openEditModal(edit.getAttribute('data-id'));
   });
 
+  ['load', 'error'].forEach(function (type) {
+    els.list.addEventListener(type, function (e) {
+      var t = e.target;
+      if (t && t.classList && t.classList.contains('lc-fav-img')) faviconSettled(t, type === 'load');
+    }, true);
+  });
+
   function renderCard(item) {
     var safeUrl = escapeHtml(item.url || '#');
     var itemTags = item.tags || [];
     var pal = itemTags.length ? paletteForTag(itemTags[0], state.tags) : TAG_PALETTE[6];
     var thumb = resolveThumbnail(item);
-    var favicon = getFaviconUrl(item.url);
     var domain = (getDomain(item.url) || '').replace(/^www\./, '');
-    // 画像が読めないときは下のプレースホルダー(ファビコン+ドメイン)が見える
+    // 画像が無い・読めないときは下のプレースホルダー(大きめのサイトアイコン+ドメイン)が見える
     var media = '<span class="lc-card-ph" style="--dot:' + pal.accent + '">' +
-        (favicon ? '<img src="' + escapeHtml(favicon) + '" alt="" loading="lazy" onerror="this.style.visibility=\'hidden\'" />' : '') +
+        faviconHtml(item.url, 'l') +
         '<span>' + escapeHtml(domain) + '</span></span>' +
       (thumb ? '<img class="lc-card-thumb" src="' + escapeHtml(thumb) + '" alt="" loading="lazy" referrerpolicy="no-referrer" onerror="this.style.display=\'none\'" />' : '');
     var tagHtml = itemTags.map(function (tag) {
@@ -1064,7 +1090,7 @@
         (item.description ? '<div class="lc-card-desc">' + escapeHtml(item.description) + '</div>' : '') +
         (tagHtml ? '<div class="lc-card-tags">' + tagHtml + '</div>' : '') +
         '<div class="lc-card-footer">' +
-          '<span class="lc-card-url" title="' + safeUrl + '">' + escapeHtml(domain || item.url || '') + '</span>' +
+          '<span class="lc-card-src">' + faviconHtml(item.url, 's') + '<span class="lc-card-url" title="' + safeUrl + '">' + escapeHtml(domain || item.url || '') + '</span></span>' +
           (state.isOwner ?
             '<span class="lc-card-actions">' +
               '<button class="lc-icon-btn lc-card-edit" data-id="' + escapeHtml(item.id) + '" title="編集" aria-label="編集">' + ICON.edit + '</button>' +
@@ -2041,7 +2067,14 @@
       '.lc-card:hover { border-color:var(--lc-line-strong); box-shadow:0 10px 28px -12px rgba(21,23,28,.22); transform:translateY(-2px); }',
       '.lc-card-media { position:relative; display:block; aspect-ratio:1.91 / 1; background:var(--lc-canvas); overflow:hidden; border-bottom:1px solid var(--lc-line); }',
       '.lc-card-ph { position:absolute; inset:0; display:flex; flex-direction:column; align-items:center; justify-content:center; gap:8px; background:#F1F1F7; background:linear-gradient(135deg, color-mix(in srgb, var(--dot) 10%, #fff), color-mix(in srgb, var(--dot) 4%, #fff)); color:var(--lc-muted); font-size:11.5px; }',
-      '.lc-card-ph img { width:28px; height:28px; border-radius:7px; background:#fff; padding:3px; box-shadow:0 1px 2px rgba(0,0,0,.08); }',
+      '.lc-fav { position:relative; flex:none; display:inline-flex; align-items:center; justify-content:center; overflow:hidden; background:hsl(var(--h) 55% 46%); color:#fff; font-weight:700; line-height:1; }',
+      '.lc-fav::before { content:attr(data-l); }',
+      '.lc-fav-img { position:absolute; inset:0; width:100%; height:100%; object-fit:contain; background:#fff; opacity:0; transition:opacity .15s; }',
+      '.lc-fav-img.is-ok { opacity:1; }',
+      '.lc-fav-l { width:52px; height:52px; border-radius:14px; font-size:24px; box-shadow:0 1px 2px rgba(16,18,24,.08), 0 6px 16px -8px rgba(16,18,24,.25); }',
+      '.lc-fav-l .lc-fav-img { padding:9px; }',
+      '.lc-fav-s { width:16px; height:16px; border-radius:4px; font-size:9.5px; }',
+      '.lc-card-src { display:flex; align-items:center; gap:6px; min-width:0; }',
       '.lc-card-thumb { position:absolute; inset:0; width:100%; height:100%; object-fit:cover; display:block; transition:transform .4s ease; }',
       '.lc-card:hover .lc-card-thumb { transform:scale(1.03); }',
       '.lc-card-body { display:flex; flex-direction:column; gap:8px; padding:13px 14px 12px; flex:1; min-width:0; }',
