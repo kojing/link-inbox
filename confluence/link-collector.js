@@ -1,5 +1,5 @@
 /*!
- * リンク集 for Confluence (Server / Data Center) — 本体 v4.1.0
+ * リンク集 for Confluence (Server / Data Center) — 本体 v4.2.0
  *
  * 使い方: このファイルをConfluenceのページに添付し、link-collector.embed.html の内容を
  *         本体ページの HTML マクロに貼る。設定は埋め込みHTML側に書くので、このファイルは編集不要。
@@ -30,7 +30,7 @@
     '要確認'
   ];
 
-  var VERSION = '4.1.0';
+  var VERSION = '4.2.0';
   // 設定は埋め込みHTML側の window.LINK_COLLECTOR_CONFIG に書く(このファイルは全ページ共通・編集不要)
   var CONFIG = {
     OWNER_USERNAME: '',                  // 自分のConfluenceユーザー名(一致する人だけ編集UIを表示)
@@ -1216,6 +1216,8 @@
       state.items = state.items.filter(function (i) { return i.id !== id; });
       closeModal();
       persistAndRender('削除しました');
+      // iPhone から取り込んだものは「取りこぼし確認」に再表示しない
+      if (item.relayId) rememberDismissed([item.relayId]).catch(function () {});
     });
   }
 
@@ -1373,6 +1375,7 @@
     return out;
   }
 
+  var RELAY_TAB = 'tab-' + Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
   async function relayRun(c, token, onProgress) {
     var progress = onProgress || function () {};
     var base = 'https://api.github.com/repos/' + encodeURIComponent(c.owner) + '/' + encodeURIComponent(c.repo);
@@ -1385,68 +1388,97 @@
     progress('iPhoneからの新着を確認中…');
     var etagRec = null; try { etagRec = JSON.parse(lsGet(relayEtagKey()) || 'null'); } catch (_) {}
     var useEtag = etagRec && etagRec.source === source && etagRec.sha === cursor && cursor;
-    var headRes = await relayRequest(base + '/commits/' + encodeURIComponent(c.branch), token, useEtag ? { 'If-None-Match': etagRec.etag } : null);
+    // 末尾の _= は途中のキャッシュ(最大60秒)を避けるため。保存直後の新着を取りこぼさない
+    var headRes = await relayRequest(base + '/commits/' + encodeURIComponent(c.branch) + '?_=' + Date.now(), token, useEtag ? { 'If-None-Match': etagRec.etag } : null);
     if (headRes.status === 304) return { added: 0, updated: 0, skipped: 0, idle: true };
     if (!headRes.ok) throw new Error('GitHub HTTP ' + headRes.status + '。リポジトリ・ブランチ・トークン権限を確認してください。');
     var head = (await headRes.json()).sha;
     var etag = headRes.headers.get('ETag');
     if (head === cursor) { if (etag) lsSet(relayEtagKey(), JSON.stringify({ source: source, sha: head, etag: etag })); return { added: 0, updated: 0, skipped: 0, idle: true }; }
 
-    // 2) 前回からの差分。初回・履歴の書き換え・300ファイル超のときだけ一覧を全件確認する。
-    var files = null;
-    if (cursor) {
-      try {
-        var cmp = await relayJson(base + '/compare/' + cursor + '...' + head, token);
-        if ((cmp.status === 'ahead' || cmp.status === 'identical') && Array.isArray(cmp.files) && cmp.files.length < 300) {
-          files = cmp.files.filter(function (f) { return f.status === 'added' || f.status === 'modified'; })
-            .map(function (f) { return { path: f.filename, status: f.status }; });
-        }
-      } catch (e) { if (e.status !== 404) throw e; }
-    }
-    if (!files) {
-      progress('受信箱の一覧を確認中…');
-      var tree = await relayJson(base + '/git/trees/' + head + '?recursive=1', token);
-      if (tree.truncated || !Array.isArray(tree.tree)) throw new Error('ファイル一覧が完全に取得できません。専用リポジトリを使ってください。');
-      var legacyDone = new Set(meta.relayProcessed || []);
-      var knownRelay = new Set(state.items.map(function (x) { return x.relayId; }).filter(Boolean));
-      files = tree.tree.filter(function (f) { return f.type === 'blob' && RELAY_INBOX_RE.test(f.path) && !legacyDone.has(source + ':' + f.path); })
-        .map(function (f) {
-          var id = f.path.match(RELAY_INBOX_RE)[1].toLowerCase();
-          return { path: f.path, status: knownRelay.has(id) ? 'modified' : 'added' };
-        })
-        // 既に取り込み済みで画像もあるものは中身を取りに行かない
-        .filter(function (f) {
-          if (f.status !== 'modified') return true;
-          var id = f.path.match(RELAY_INBOX_RE)[1].toLowerCase();
-          return state.items.some(function (x) { return x.relayId === id && !x.thumbnailUrl; });
-        });
-    }
-    files = files.filter(function (f) { return RELAY_INBOX_RE.test(f.path); });
-
-    // 3) 該当ファイルの中身だけ並列(6本)で取得
-    if (files.length) progress('新着 ' + files.length + '件を取得中…');
-    var bodies = await relayPool(files, 6, async function (f) {
-      var res = await relayRequest(base + '/contents/' + f.path.split('/').map(encodeURIComponent).join('/') + '?ref=' + head, token, { Accept: 'application/vnd.github.raw+json' });
-      if (!res.ok) throw new Error('GitHub HTTP ' + res.status + ': ' + f.path);
-      var text = await res.text();
-      if (text.length > 65536) throw new Error('取り込みファイルが大きすぎます: ' + f.path);
-      return JSON.parse(text);
+    // 新着があるときだけ、同期用ページの索引に「取込中」を2分間記録する。
+    // 2台の PC が同時に取り込むと、取り込み地点(cursor)を追い越したり巻き戻したりして抜けや重複が起きるため。
+    // あわせて取り込み地点を最新の索引から読み直す(この PC の記録が古くても、他の PC が進めた所から続ける)
+    var lease = await state.store.mutateMeta(function (m) {
+      var l = m.relayLease, now = Date.now();
+      if (l && l.by !== RELAY_TAB && l.until > now) return { changed: false, locked: true };
+      m.relayLease = { by: RELAY_TAB, until: now + 120000 };
+      return { cursor: m.relay && m.relay.source === source ? (m.relay.cursor || null) : null };
     });
-    var entries = files.map(function (f, i) { return { path: f.path, status: f.status, item: bodies[i] }; });
+    if (lease.locked) return { added: 0, updated: 0, skipped: 0, idle: true, locked: true };
+    cursor = lease.cursor;
+    var released = false;
+    try {
+      if (head === cursor) return { added: 0, updated: 0, skipped: 0, idle: true };
 
-    // 4) 一覧に反映 → 変わった領域だけ保存 → 最後に取り込み地点を記録(途中で失敗しても次回やり直せる)
-    var r = relayApply(state.items, state.tags, entries);
-    if (r.added || r.updated) {
-      progress('PCに保存して同期中…');
-      await commitLocal(); renderTagFilterChips(); render();
-      await pushNow();
+      // 2) 前回からの差分。初回・履歴の書き換え・300ファイル超のときだけ一覧を全件確認する。
+      var files = null;
+      if (cursor) {
+        try {
+          var cmp = await relayJson(base + '/compare/' + cursor + '...' + head, token);
+          if ((cmp.status === 'ahead' || cmp.status === 'identical') && Array.isArray(cmp.files) && cmp.files.length < 300) {
+            files = cmp.files.filter(function (f) { return f.status === 'added' || f.status === 'modified'; })
+              .map(function (f) { return { path: f.filename, status: f.status }; });
+          }
+        } catch (e) { if (e.status !== 404) throw e; }
+      }
+      if (!files) {
+        progress('受信箱の一覧を確認中…');
+        var tree = await relayJson(base + '/git/trees/' + head + '?recursive=1', token);
+        if (tree.truncated || !Array.isArray(tree.tree)) throw new Error('ファイル一覧が完全に取得できません。専用リポジトリを使ってください。');
+        var legacyDone = new Set(meta.relayProcessed || []);
+        var knownRelay = new Set(state.items.map(function (x) { return x.relayId; }).filter(Boolean));
+        files = tree.tree.filter(function (f) { return f.type === 'blob' && RELAY_INBOX_RE.test(f.path) && !legacyDone.has(source + ':' + f.path); })
+          .map(function (f) {
+            var id = f.path.match(RELAY_INBOX_RE)[1].toLowerCase();
+            return { path: f.path, status: knownRelay.has(id) ? 'modified' : 'added' };
+          })
+          // 既に取り込み済みで画像もあるものは中身を取りに行かない
+          .filter(function (f) {
+            if (f.status !== 'modified') return true;
+            var id = f.path.match(RELAY_INBOX_RE)[1].toLowerCase();
+            return state.items.some(function (x) { return x.relayId === id && !x.thumbnailUrl; });
+          });
+      }
+      files = files.filter(function (f) { return RELAY_INBOX_RE.test(f.path); });
+
+      // 3) 該当ファイルの中身だけ並列(6本)で取得
+      if (files.length) progress('新着 ' + files.length + '件を取得中…');
+      var bodies = await relayPool(files, 6, async function (f) {
+        var res = await relayRequest(base + '/contents/' + f.path.split('/').map(encodeURIComponent).join('/') + '?ref=' + head, token, { Accept: 'application/vnd.github.raw+json' });
+        if (!res.ok) throw new Error('GitHub HTTP ' + res.status + ': ' + f.path);
+        var text = await res.text();
+        if (text.length > 65536) throw new Error('取り込みファイルが大きすぎます: ' + f.path);
+        return JSON.parse(text);
+      });
+      var entries = files.map(function (f, i) { return { path: f.path, status: f.status, item: bodies[i] }; });
+
+      // 4) 一覧に反映 → 変わった領域だけ保存 → 最後に取り込み地点を記録(途中で失敗しても次回やり直せる)
+      var r = relayApply(state.items, state.tags, entries);
+      if (r.added || r.updated) {
+        progress('PCに保存して同期中…');
+        await commitLocal(); renderTagFilterChips(); render();
+        await pushNow();
+      }
+      // 取り込み地点を進める。読み直したときから誰も動かしていない場合だけ(追い越し・巻き戻し防止)
+      await state.store.mutateMeta(function (m) {
+        var now = m.relay && m.relay.source === source ? (m.relay.cursor || null) : null;
+        if (now === cursor) { m.relay = { source: source, cursor: head }; delete m.relayProcessed; }
+        if (m.relayLease && m.relayLease.by === RELAY_TAB) delete m.relayLease;
+      });
+      released = true;
+      if (etag) lsSet(relayEtagKey(), JSON.stringify({ source: source, sha: head, etag: etag }));
+      return r;
+    } finally {
+      if (!released) state.store.mutateMeta(function (m) {
+        if (!m.relayLease || m.relayLease.by !== RELAY_TAB) return { changed: false };
+        delete m.relayLease;
+      }).catch(function () {});
     }
-    await state.store.mutateMeta(function (m) { m.relay = { source: source, cursor: head }; delete m.relayProcessed; });
-    if (etag) lsSet(relayEtagKey(), JSON.stringify({ source: source, sha: head, etag: etag }));
-    return r;
   }
 
   function relaySummary(r) {
+    if (r.locked) return '別の PC で取込中のため、今回は見送りました（そちらの取込分は同期で届きます）';
     if (r.idle || (!r.added && !r.updated && !r.skipped)) return 'iPhoneからの新着はありません';
     var parts = [];
     if (r.added) parts.push(r.added + '件を追加');
@@ -1526,27 +1558,10 @@
     if (!res.ok) throw new Error('Confluence HTTP ' + res.status);
     return res.json();
   }
-  async function propSet(pageId, key, value) {
-    var cur = await propGet(pageId, key);
-    var body = cur ? { key: key, value: value, version: { number: cur.version.number + 1 } } : { key: key, value: value };
-    var res = await fetch(propUrl(pageId, cur ? key : ''), { method: cur ? 'PUT' : 'POST', credentials: 'same-origin', headers: { Accept: 'application/json', 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
-    if (!res.ok) throw new Error('Confluence HTTP ' + res.status);
-  }
   async function propDelete(pageId, key) {
     var res = await fetch(propUrl(pageId, key), { method: 'DELETE', credentials: 'same-origin', headers: { Accept: 'application/json' } });
     if (!res.ok && res.status !== 404) throw new Error('Confluence HTTP ' + res.status);
   }
-  var POINTER_KEY = 'link-collector-sync';
-  // 旧版(v4.0.x)の追加用ページが同期用ページを見つけられるように、本体ページに小さな目印を置く
-  async function ensurePointer() {
-    if (state.syncPageId === String(state.pageId)) return;
-    try {
-      var cur = await propGet(state.pageId, POINTER_KEY);
-      if (cur && cur.value && String(cur.value.syncPageId) === state.syncPageId && cur.value.key === CONFIG.PROPERTY_KEY) return;
-      await propSet(state.pageId, POINTER_KEY, { syncPageId: state.syncPageId, key: CONFIG.PROPERTY_KEY });
-    } catch (e) { console.warn('[link-collector] 目印の保存に失敗', e); }
-  }
-
   // 本体ページに残っている旧データ(v3以前)を同期用ページへ移す(本人のみ・1回だけ)。旧データは消さない。
   async function migrateMainPage() {
     if (state.syncPageId === String(state.pageId)) return 0;
@@ -1622,6 +1637,8 @@
           try {
             var rr = await relayRun(s, token, function (msg) { setStatus(msg); });
             if (rr.added || rr.updated) { renderTagFilterChips(); render(); }
+            // 別の PC が取込中だったときは、その結果を少し後に読み込む
+            if (rr.locked) setTimeout(function () { syncNow().catch(function () {}); }, 6000);
             done.push(relaySummary(rr));
           } catch (e) { errs.push('iPhoneから取り込めませんでした: ' + e.message); }
           finally { relayBusy = false; }
@@ -1632,6 +1649,85 @@
       else setStatus('同期しました（' + done.join('・') + '）');
       return { done: done, errors: errs };
     } finally { fullSyncBusy = false; els.btnSync.disabled = false; }
+  }
+
+  // ---- 取りこぼし確認: GitHub の受信箱全体と一覧を突き合わせ、入っていないものを選んで追加する ----
+  function shortId(id) { return String(id).replace(/-/g, '').slice(0, 12).toLowerCase(); }
+  // 追加しなかったもの・一覧で削除したものの印(先頭12桁だけ・最新800件)。次の確認から出さない
+  function rememberDismissed(ids) {
+    if (!ids.length) return Promise.resolve();
+    return state.store.mutateMeta(function (m) {
+      var list = Array.isArray(m.relayDismissed) ? m.relayDismissed : [];
+      var add = ids.map(shortId).filter(function (x) { return list.indexOf(x) < 0; });
+      if (!add.length) return { changed: false };
+      m.relayDismissed = list.concat(add).slice(-800);
+    });
+  }
+  async function relayAudit(c, token, progress) {
+    var base = 'https://api.github.com/repos/' + encodeURIComponent(c.owner) + '/' + encodeURIComponent(c.repo);
+    progress('GitHub の受信箱を確認中…');
+    var head = (await relayJson(base + '/commits/' + encodeURIComponent(c.branch) + '?_=' + Date.now(), token)).sha;
+    var tree = await relayJson(base + '/git/trees/' + head + '?recursive=1', token);
+    if (tree.truncated || !Array.isArray(tree.tree)) throw new Error('ファイル一覧が完全に取得できません。');
+    var known = new Set(state.items.map(function (x) { return x.relayId; }).filter(Boolean));
+    var urls = new Set(state.items.map(function (x) { return x.url; }));
+    var dismissed = new Set(state.store.meta().relayDismissed || []);
+    var cand = tree.tree.filter(function (f) { return f.type === 'blob' && RELAY_INBOX_RE.test(f.path); })
+      .map(function (f) { return { path: f.path, id: f.path.match(RELAY_INBOX_RE)[1].toLowerCase() }; })
+      .filter(function (f) { return !known.has(f.id) && !dismissed.has(shortId(f.id)); });
+    var total = cand.length;
+    cand = cand.slice(0, 200);
+    if (cand.length) progress('一覧に無い ' + total + '件の中身を確認中…');
+    var bodies = await relayPool(cand, 6, async function (f) {
+      var res = await relayRequest(base + '/contents/' + f.path.split('/').map(encodeURIComponent).join('/') + '?ref=' + head, token, { Accept: 'application/vnd.github.raw+json' });
+      if (!res.ok) return null;
+      try { return JSON.parse(await res.text()); } catch (_) { return null; }
+    });
+    var out = [];
+    cand.forEach(function (f, i) {
+      var x; try { x = relayNormalize(bodies[i], f.path); } catch (_) { return; }
+      out.push({ id: f.id, item: x, dupUrl: urls.has(x.url) });
+    });
+    out.sort(function (a, b) { return String(b.item.createdAt).localeCompare(String(a.item.createdAt)); });
+    return { list: out, more: total - cand.length };
+  }
+  async function openAuditModal() {
+    var s = relaySettings(), token = relayToken(s);
+    openModal('<div class="modal-header"><h6 class="modal-title mb-0">iPhone の取りこぼしを確認</h6></div><div class="modal-body"><div class="lc-set-result small" role="status">確認中…</div></div>' +
+      '<div class="modal-footer"><button class="btn btn-sm btn-outline-secondary lc-audit-close">閉じる</button></div>');
+    els.modal.querySelector('.lc-audit-close').addEventListener('click', closeModal);
+    var res;
+    try { res = await relayAudit(s, token, function (m) { var o = els.modal.querySelector('.lc-set-result'); if (o) o.textContent = m; }); }
+    catch (e) { var o = els.modal.querySelector('.lc-set-result'); if (o) o.textContent = '確認できませんでした: ' + e.message; return; }
+    if (!els.modal.querySelector('.lc-audit-close')) return; // 閉じられた
+    var list = res.list;
+    if (!list.length) { els.modal.querySelector('.lc-set-result').textContent = '取りこぼしはありません。GitHub の受信箱にあるものは、すべて一覧に入っています。'; return; }
+    openModal('<div class="modal-header"><h6 class="modal-title mb-0">iPhone の取りこぼしを確認</h6></div>' +
+      '<div class="modal-body"><p class="small mb-2">GitHub の受信箱にあって、一覧に入っていないものが ' + list.length + '件' + (res.more ? '（ほか ' + res.more + '件は次回）' : '') + 'あります。追加するものを選んでください。<br><span class="text-muted">一覧で削除したものも出ることがあります。チェックを外したものは、次から表示しません。</span></p>' +
+      '<div class="lc-audit-list">' + list.map(function (e, i) {
+        return '<label class="lc-audit-row"><input type="checkbox" data-i="' + i + '"' + (e.dupUrl ? '' : ' checked') + '><span><b>' + escapeHtml(e.item.title) + '</b><br><span class="text-muted">' + escapeHtml(getDomain(e.item.url) || '') + '・' + escapeHtml(fmtTime(e.item.createdAt)) + (e.dupUrl ? '・<span class="lc-audit-dup">同じURLが登録済み</span>' : '') + '</span></span></label>';
+      }).join('') + '</div><div class="lc-set-result small mt-2" role="status"></div></div>' +
+      '<div class="modal-footer"><button class="btn btn-sm btn-outline-secondary lc-audit-close">閉じる</button><button class="btn btn-sm btn-primary lc-audit-add">選んだものを追加</button></div>');
+    var modal = els.modal;
+    modal.querySelector('.lc-audit-close').addEventListener('click', closeModal);
+    modal.querySelector('.lc-audit-add').addEventListener('click', async function () {
+      var btn = this; btn.disabled = true;
+      var picked = [], skipped = [];
+      modal.querySelectorAll('.lc-audit-row input').forEach(function (cb) { (cb.checked ? picked : skipped).push(list[+cb.getAttribute('data-i')]); });
+      picked.forEach(function (e) {
+        var x = e.item, it = { id: uid(), relayId: e.id, title: x.title, url: x.url, tags: x.tags, description: x.description, createdAt: x.createdAt };
+        if (x.thumbnailUrl) it.thumbnailUrl = x.thumbnailUrl;
+        state.items.push(it);
+        x.tags.forEach(function (t) { if (state.tags.indexOf(t) < 0) state.tags.push(t); });
+      });
+      var out = modal.querySelector('.lc-set-result');
+      try {
+        if (picked.length) { await commitLocal(); renderTagFilterChips(); render(); await pushNow(); }
+        await rememberDismissed(skipped.map(function (e) { return e.id; }));
+        out.textContent = picked.length + '件を追加しました' + (skipped.length ? '（' + skipped.length + '件は今後表示しません）' : '');
+        setStatus(out.textContent);
+      } catch (e) { out.textContent = 'PCには保存しました。同期できませんでした: ' + e.message; }
+    });
   }
 
   // 歯車: 同期の状態と、iPhone からの取込の設定(オプション)
@@ -1652,7 +1748,8 @@
       '<label class="d-flex gap-2 align-items-start mt-2 small"><input type="checkbox" class="lc-relay-public mt-1"' + (s.public ? ' checked' : '') + '><span>公開リポジトリ（トークン不要）</span></label>' +
       '<label class="form-label small mt-1 mb-0 lc-token-field">読み取りトークン（Contents: Read-only・この PC のブラウザにだけ保存）<input type="password" autocomplete="off" class="form-control form-control-sm lc-relay-token" placeholder="' + (hasToken ? '保存済み（変更するときだけ入力）' : 'github_pat_…') + '"></label>' +
       '<label class="d-flex gap-2 align-items-start mt-2 small"><input type="checkbox" class="lc-relay-auto mt-1"' + (s.auto ? ' checked' : '') + '><span>ページを開いたときも自動で取り込む</span></label>' +
-      '<p class="small text-muted mb-0 mt-1">トークン以外の設定は同期用ページにも保存され、別の PC でも使われます。リポジトリを空にして保存すると取込をやめます。</p>'
+      '<p class="small text-muted mb-0 mt-1">トークン以外の設定は同期用ページにも保存され、別の PC でも使われます。リポジトリを空にして保存すると取込をやめます。</p>' +
+      (s.owner ? '<button class="btn btn-sm btn-outline-secondary mt-2 lc-audit-open">取りこぼしを確認</button>' : '')
       : '<h6 class="lc-set-h">iPhone からの取込</h6><p class="small text-muted mb-0">本人（' + escapeHtml(CONFIG.OWNER_USERNAME || '未設定') + '）でログインしたときだけ設定・実行できます。</p>';
     openModal('<div class="modal-header"><h6 class="modal-title mb-0">設定</h6></div>' +
       '<div class="modal-body">' +
@@ -1705,6 +1802,8 @@
         out.textContent = '本体ページの旧データを削除しました。'; cleanup.remove();
       } catch (e) { out.textContent = '削除に失敗しました: ' + e.message; cleanup.disabled = false; }
     });
+    var auditBtn = q('.lc-audit-open');
+    if (auditBtn) auditBtn.addEventListener('click', openAuditModal);
     var save = q('.lc-set-save');
     if (save) save.addEventListener('click', async function () {
       var get = function (name) { return q('.lc-relay-' + name).value.trim(); };
@@ -1829,7 +1928,6 @@
         if (separate) {
           var moved = await migrateMainPage();
           if (moved) setStatus('本体ページの旧データ ' + moved + '件を同期用ページに移しました');
-          ensurePointer();
         }
         if (r.view.legacyInline) { var n = await migrateInline(); setStatus('旧形式の ' + n + '件を分割保存に移しました'); }
         if (state.store.pending()) await pushNow();
@@ -1898,6 +1996,9 @@
       '.lc-dup-note { margin-top:6px; font-size:12px; color:#A66300; background:#FFF8EE; border:1px solid #F0D3A8; border-radius:8px; padding:4px 8px; }',
       '.lc-add-msg { font-size:14px; line-height:1.7; } .lc-add-msg.is-error { color:var(--lc-danger); } .lc-add-sub { font-size:12px; color:var(--lc-muted); }',
       '.lc-btn.lc-btn-icon { padding-left:9px; padding-right:9px; }',
+      '.lc-audit-list { display:grid; gap:4px; max-height:46vh; overflow:auto; border:1px solid var(--lc-line); border-radius:12px; padding:6px; }',
+      '.lc-audit-row { display:grid; grid-template-columns:18px 1fr; gap:8px; align-items:start; padding:6px 8px; border-radius:8px; font-size:12.5px; cursor:pointer; }',
+      '.lc-audit-row:hover { background:var(--lc-canvas); } .lc-audit-row input { margin-top:3px; } .lc-audit-dup { color:#A66300; }',
       '.lc-set-h { font-size:13px; font-weight:700; color:var(--lc-ink); margin:0 0 8px; }',
       '.lc-set-grid { display:grid; grid-template-columns:1fr 1fr 90px; gap:8px; }',
       '.lc-set-grid input { margin-top:4px; }',
