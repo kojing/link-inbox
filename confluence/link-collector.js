@@ -1,5 +1,5 @@
 /*!
- * リンク集 for Confluence (Server / Data Center) — 本体 v4.0.1
+ * リンク集 for Confluence (Server / Data Center) — 本体 v4.0.2
  *
  * 使い方: このファイルをConfluenceのページに添付し、link-collector.embed.html の内容を
  *         本体ページの HTML マクロに貼る。設定は埋め込みHTML側に書くので、このファイルは編集不要。
@@ -30,7 +30,7 @@
     '要確認'
   ];
 
-  var VERSION = '4.0.1';
+  var VERSION = '4.0.2';
   // 設定は埋め込みHTML側の window.LINK_COLLECTOR_CONFIG に書く(このファイルは全ページ共通・編集不要)
   var CONFIG = {
     OWNER_USERNAME: '',                  // 自分のConfluenceユーザー名(一致する人だけ編集UIを表示)
@@ -709,6 +709,14 @@
   if (hostEl.shadowRoot) return; // 二重読み込み防止
   hostEl.setAttribute('data-bs-theme', 'light');
   var root = hostEl.attachShadow({ mode: 'open' });
+  // Shadow DOM の中の入力欄で打ったキーは、Confluence からはホスト要素で起きたように見えるため
+  // 「入力中ではない」と判断されてショートカット(c, e, / など)が発動してしまう。入力中のキーは外へ伝えない。
+  ['keydown', 'keypress', 'keyup'].forEach(function (type) {
+    hostEl.addEventListener(type, function (e) {
+      var t = e.composedPath ? e.composedPath()[0] : e.target;
+      if (t && (t.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(t.tagName))) e.stopPropagation();
+    });
+  });
 
   var styleEl = document.createElement('style');
   styleEl.textContent = BOOTSTRAP_CSS_TEXT() + '\n' + EXTRA_CSS();

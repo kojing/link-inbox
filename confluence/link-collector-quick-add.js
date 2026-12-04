@@ -1,5 +1,5 @@
 /*!
- * リンク集 for Confluence — 追加用ポップアップ v4.0.1
+ * リンク集 for Confluence — 追加用ポップアップ v4.0.2
  *
  * ブックマークレットから開く「追加だけ」の軽い画面。設定した TARGETS のうち enabled のものすべてに同時追加する。
  * 使い方: このファイルを添付し、link-collector-quick-add.embed.html の内容を追加用ページの HTML マクロに貼る。
@@ -14,7 +14,7 @@
     'デザインシステム・思考法', 'AIツール', 'ゲーム/アニメ', '個人メモ', '映画', '要確認'
   ];
 
-  var VERSION = '4.0.1';
+  var VERSION = '4.0.2';
   // 設定は埋め込みHTML側の window.LINK_COLLECTOR_QUICKADD_CONFIG に書く
   var CONFIG = {
     TARGETS: [],                         // 追加先 [{ id: '本体ページID', label: '表示名', enabled: true, syncPageId: '(任意)同期用ページID' }]
@@ -471,6 +471,14 @@
     try { document.title = 'リンク集に追加'; } catch (e) {}
   }
   var root = hostEl.attachShadow({ mode: 'open' });
+  // Shadow DOM の中の入力欄で打ったキーは、Confluence からはホスト要素で起きたように見えるため
+  // 「入力中ではない」と判断されてショートカット(c, e, / など)が発動してしまう。入力中のキーは外へ伝えない。
+  ['keydown', 'keypress', 'keyup'].forEach(function (type) {
+    hostEl.addEventListener(type, function (e) {
+      var t = e.composedPath ? e.composedPath()[0] : e.target;
+      if (t && (t.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(t.tagName))) e.stopPropagation();
+    });
+  });
 
   var styleEl = document.createElement('style');
   styleEl.textContent = CSS_TEXT();
