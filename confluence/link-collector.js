@@ -1,5 +1,5 @@
 /*!
- * リンク集 for Confluence (Server / Data Center) — 本体 v4.2.1
+ * リンク集 for Confluence (Server / Data Center) — 本体 v4.2.2
  *
  * 使い方: このファイルをConfluenceのページに添付し、link-collector.embed.html の内容を
  *         本体ページの HTML マクロに貼る。設定は埋め込みHTML側に書くので、このファイルは編集不要。
@@ -30,13 +30,14 @@
     '要確認'
   ];
 
-  var VERSION = '4.2.1';
+  var VERSION = '4.2.2';
   // 設定は埋め込みHTML側の window.LINK_COLLECTOR_CONFIG に書く(このファイルは全ページ共通・編集不要)
   var CONFIG = {
     OWNER_USERNAME: '',                  // 自分のConfluenceユーザー名(一致する人だけ編集UIを表示)
     SYNC_PAGE_ID: '',                    // PC間同期に使う別ページのID(空なら本体ページ自身に保存)
     SHARD_COUNT: 32,                     // 同期用ページのリンク本体の分割数(1個30,000バイト)
-    RELAY_DELAY_MS: 4000,                // iPhoneからの自動取込を始めるまでの待ち時間
+    RELAY_DELAY_MS: 4000,
+    FAVICON: true,                       // ブラウザのタブのアイコンをリンク集用にする(false で Confluence のまま)                // iPhoneからの自動取込を始めるまでの待ち時間
     PROPERTY_KEY: 'link-collector-data', // 索引のキー。リンク本体は <KEY>-00〜 に分割保存(通常は変更しない)
     DISABLED_SPACES: [],                 // このスペースキーでは閲覧のみ
     DISABLED_DOMAINS: [],                // このドメインでは閲覧のみ
@@ -710,6 +711,40 @@
   hostEl.setAttribute('data-bs-theme', 'light');
   // ?lc_add=1 で開いたとき(ブックマークレット)は、一覧を出さずに追加フォームだけを全面に表示する
   var ADD_MODE = new URLSearchParams(location.search).get('lc_add') === '1';
+
+  // ブラウザのタブのアイコン: 一覧はインディゴ地に白いしおり、追加画面は白い「+」。
+  // Confluence のアイコンの代わりに出すので、タブが並んでもリンク集のページだと分かる
+  function setTabIcon(kind) {
+    if (CONFIG.FAVICON === false) return;
+    try {
+      var c = document.createElement('canvas'); c.width = c.height = 64;
+      var g = c.getContext('2d');
+      var r = 15;
+      g.beginPath();
+      g.moveTo(r, 0); g.arcTo(64, 0, 64, 64, r); g.arcTo(64, 64, 0, 64, r); g.arcTo(0, 64, 0, 0, r); g.arcTo(0, 0, 64, 0, r); g.closePath();
+      var grad = g.createLinearGradient(0, 0, 64, 64);
+      grad.addColorStop(0, '#6E6EE6'); grad.addColorStop(1, '#4744C2');
+      g.fillStyle = grad; g.fill();
+      g.fillStyle = '#FFFFFF'; g.strokeStyle = '#FFFFFF'; g.lineJoin = 'round'; g.lineCap = 'round';
+      if (kind === 'add') {
+        g.lineWidth = 9;
+        g.beginPath(); g.moveTo(32, 16); g.lineTo(32, 48); g.moveTo(16, 32); g.lineTo(48, 32); g.stroke();
+      } else {
+        // しおり(ブックマーク)
+        g.lineWidth = 4;
+        g.beginPath(); g.moveTo(20, 13); g.lineTo(44, 13); g.lineTo(44, 52); g.lineTo(32, 42); g.lineTo(20, 52); g.closePath();
+        g.fill(); g.stroke();
+        g.fillStyle = '#5B5BD6';
+        g.fillRect(25, 21, 14, 3.5); g.fillRect(25, 28, 9, 3.5);
+      }
+      var href = c.toDataURL('image/png');
+      Array.prototype.slice.call(document.querySelectorAll('link[rel~="icon"]')).forEach(function (l) { if (l.parentNode) l.parentNode.removeChild(l); });
+      var link = document.createElement('link');
+      link.rel = 'icon'; link.type = 'image/png'; link.href = href; link.setAttribute('data-link-collector', '1');
+      (document.head || document.documentElement).appendChild(link);
+    } catch (e) { /* アイコンを変えられなくても動作には影響しない */ }
+  }
+  setTabIcon(ADD_MODE ? 'add' : 'list');
   if (ADD_MODE) {
     hostEl.style.cssText = 'position:fixed;inset:0;z-index:2147483000;overflow:auto;background:#F5F6F8;margin:0;';
     document.documentElement.style.overflow = 'hidden';
