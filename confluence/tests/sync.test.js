@@ -2,8 +2,7 @@
 const fs = require('fs'), path = require('path'), assert = require('assert');
 const { makeConfluence } = require('./fakecf');
 const block = (file) => { const s = fs.readFileSync(path.join(__dirname, '..', file), 'utf8'); const a = s.indexOf('// BEGIN LC SYNC'), b = s.indexOf('// END LC SYNC'); assert(a > 0 && b > a, 'LC SYNC block not found in ' + file); return s.slice(a, b); };
-const main = block('link-collector.js'), qa = block('link-collector-quick-add.js');
-assert.strictEqual(main, qa, '本体とポップアップの LCSync が食い違っています');
+const main = block('link-collector.js');
 const LCSync = new Function(main + '; return LCSync;')();
 const LCSyncOtherPC = new Function(main + '; return LCSync;')(); // 別のPC(タブ間のロックを共有しない)
 

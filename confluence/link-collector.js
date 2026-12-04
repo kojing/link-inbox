@@ -1,5 +1,5 @@
 /*!
- * リンク集 for Confluence (Server / Data Center) — 本体 v4.0.2
+ * リンク集 for Confluence (Server / Data Center) — 本体 v4.1.0
  *
  * 使い方: このファイルをConfluenceのページに添付し、link-collector.embed.html の内容を
  *         本体ページの HTML マクロに貼る。設定は埋め込みHTML側に書くので、このファイルは編集不要。
@@ -30,7 +30,7 @@
     '要確認'
   ];
 
-  var VERSION = '4.0.2';
+  var VERSION = '4.1.0';
   // 設定は埋め込みHTML側の window.LINK_COLLECTOR_CONFIG に書く(このファイルは全ページ共通・編集不要)
   var CONFIG = {
     OWNER_USERNAME: '',                  // 自分のConfluenceユーザー名(一致する人だけ編集UIを表示)
@@ -38,7 +38,6 @@
     SHARD_COUNT: 32,                     // 同期用ページのリンク本体の分割数(1個30,000バイト)
     RELAY_DELAY_MS: 4000,                // iPhoneからの自動取込を始めるまでの待ち時間
     PROPERTY_KEY: 'link-collector-data', // 索引のキー。リンク本体は <KEY>-00〜 に分割保存(通常は変更しない)
-    QUICK_ADD_PAGE_URL: '',              // 追加用ポップアップページのURL(空なら本体ページを開く)
     DISABLED_SPACES: [],                 // このスペースキーでは閲覧のみ
     DISABLED_DOMAINS: [],                // このドメインでは閲覧のみ
     DISABLED_URLS: [],                   // このURL(部分一致)では閲覧のみ
@@ -263,7 +262,7 @@
   })();
   // END LEGACY STORE
 
-  // BEGIN LC SYNC (link-collector.js と link-collector-quick-add.js で同じ内容)
+  // BEGIN LC SYNC
   // 表示は PC の IndexedDB から。Confluence(同期用ページの Content Property)とは差分だけやり取りする。
   //   同期用ページ  <KEY>        … 索引: 最終同期日時(updatedAt)・各領域の版番号・タグ・iPhone取込の進み具合
   //                <KEY>-00〜NN … リンク本体(既定32分割・1個30,000バイトまで)
@@ -700,6 +699,7 @@
     importI: '<svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path d="M8 2.5v7.5M5 7l3 3 3-3M3 12.5h10" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>',
     exportI: '<svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path d="M8 10V2.5M5 5.5l3-3 3 3M3 12.5h10" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>',
     edit: '<svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path d="M10.5 3 13 5.5 6 12.5H3.5V10z" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/></svg>',
+    gear: '<svg viewBox="0 0 16 16" width="15" height="15" aria-hidden="true"><circle cx="8" cy="8" r="2.1" fill="none" stroke="currentColor" stroke-width="1.4"/><path d="M8 1.8v1.6M8 12.6v1.6M14.2 8h-1.6M3.4 8H1.8M12.4 3.6l-1.1 1.1M4.7 11.3l-1.1 1.1M12.4 12.4l-1.1-1.1M4.7 4.7 3.6 3.6" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/><circle cx="8" cy="8" r="4.3" fill="none" stroke="currentColor" stroke-width="1.4"/></svg>',
     sync: '<svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path d="M13 6.5A5 5 0 0 0 4 4.2L2.8 5.5M3 9.5a5 5 0 0 0 9 2.3l1.2-1.3M2.8 2.8v2.7h2.7M13.2 13.2v-2.7h-2.7" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>',
     trash: '<svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path d="M3 4.5h10M6.5 4.5V3h3v1.5M4.5 4.5l.6 8.5h5.8l.6-8.5" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>'
   };
@@ -708,6 +708,13 @@
   if (!hostEl) { if (window.console) console.warn('[link-collector] #' + CONFIG.ROOT_ID + ' が見つかりません'); return; }
   if (hostEl.shadowRoot) return; // 二重読み込み防止
   hostEl.setAttribute('data-bs-theme', 'light');
+  // ?lc_add=1 で開いたとき(ブックマークレット)は、一覧を出さずに追加フォームだけを全面に表示する
+  var ADD_MODE = new URLSearchParams(location.search).get('lc_add') === '1';
+  if (ADD_MODE) {
+    hostEl.style.cssText = 'position:fixed;inset:0;z-index:2147483000;overflow:auto;background:#F5F6F8;margin:0;';
+    document.documentElement.style.overflow = 'hidden';
+    try { document.title = 'リンク集に追加'; } catch (e) {}
+  }
   var root = hostEl.attachShadow({ mode: 'open' });
   // Shadow DOM の中の入力欄で打ったキーは、Confluence からはホスト要素で起きたように見えるため
   // 「入力中ではない」と判断されてショートカット(c, e, / など)が発動してしまう。入力中のキーは外へ伝えない。
@@ -723,19 +730,19 @@
   root.appendChild(styleEl);
 
   var wrapper = document.createElement('div');
-  wrapper.className = 'lc-app';
+  wrapper.className = 'lc-app' + (ADD_MODE ? ' is-addmode' : '');
   wrapper.innerHTML =
     '<div class="lc-toolbar-card">' +
       '<label class="lc-search-wrap">' + ICON.search + '<input type="search" class="lc-search" placeholder="タイトル・説明・URLで検索" aria-label="検索" /></label>' +
       '<span class="lc-count"></span>' +
       '<div class="lc-toolbar-spacer"></div>' +
       '<div class="lc-toolbar-actions">' +
-        '<button class="lc-btn lc-btn-sync" title="PC間の同期">' + ICON.sync + '<span class="lc-sync-label">同期</span></button>' +
+        '<button class="lc-btn lc-btn-sync" title="PC間の同期と iPhone からの取込">' + ICON.sync + '<span class="lc-sync-label">同期</span></button>' +
         '<button class="lc-btn lc-btn-bookmarklet" style="display:none">' + ICON.bookmark + '<span>ブックマークレット</span></button>' +
-        '<button class="lc-btn lc-btn-relay" style="display:none">' + ICON.phone + '<span>iPhoneから取込</span></button>' +
         '<button class="lc-btn lc-btn-import" style="display:none">' + ICON.importI + '<span>インポート</span></button>' +
         '<button class="lc-btn lc-btn-export" style="display:none">' + ICON.exportI + '<span>エクスポート</span></button>' +
         '<button class="lc-btn lc-btn-primary lc-btn-add" style="display:none">' + ICON.plus + '<span>追加</span></button>' +
+        '<button class="lc-btn lc-btn-icon lc-btn-gear" title="設定（同期・iPhone取込）" aria-label="設定">' + ICON.gear + '</button>' +
       '</div>' +
     '</div>' +
     '<div class="lc-tag-filter"></div>' +
@@ -744,7 +751,7 @@
   root.appendChild(wrapper);
 
   var modalOverlay = document.createElement('div');
-  modalOverlay.className = 'lc-modal-overlay';
+  modalOverlay.className = 'lc-modal-overlay' + (ADD_MODE ? ' is-page' : '');
   modalOverlay.style.display = 'none';
   modalOverlay.innerHTML = '<div class="modal-dialog"><div class="modal-content lc-modal"></div></div>';
   root.appendChild(modalOverlay);
@@ -758,7 +765,7 @@
     btnAdd: root.querySelector('.lc-btn-add'),
     btnBookmarklet: root.querySelector('.lc-btn-bookmarklet'),
     btnImport: root.querySelector('.lc-btn-import'),
-    btnRelay: root.querySelector('.lc-btn-relay'),
+    btnGear: root.querySelector('.lc-btn-gear'),
     btnExport: root.querySelector('.lc-btn-export'),
     btnSync: root.querySelector('.lc-btn-sync'),
     syncLabel: root.querySelector('.lc-sync-label'),
@@ -847,9 +854,13 @@
   function getBookmarkletPrefill() {
     var params = new URLSearchParams(location.search);
     if (params.get('lc_add') !== '1') return null;
+    var images = [];
+    try { images = JSON.parse(params.get('lc_images') || '[]'); } catch (e) {}
+    images = (Array.isArray(images) ? images : []).filter(function (u, i, a) { return typeof u === 'string' && /^https?:\/\//.test(u) && a.indexOf(u) === i; }).slice(0, 8);
     return {
       title: params.get('lc_title') || '',
-      url: params.get('lc_url') || ''
+      url: params.get('lc_url') || '',
+      images: images
     };
   }
 
@@ -883,7 +894,6 @@
     els.btnAdd.style.display = state.isOwner ? '' : 'none';
     els.btnBookmarklet.style.display = state.isOwner ? '' : 'none';
     els.btnImport.style.display = state.isOwner ? '' : 'none';
-    els.btnRelay.style.display = state.isOwner ? '' : 'none';
     els.btnExport.style.display = state.isOwner ? '' : 'none';
   }
 
@@ -978,6 +988,7 @@
   // 件数が多くても軽いように、最初は表示分だけ描画し、スクロールで続きを足す
   var RENDER_CHUNK = 60;
   function render() {
+    if (ADD_MODE) return; // 追加フォームだけを出すときは一覧を描かない
     var q = state.searchText ? state.searchText.toLowerCase() : '';
     var filtered = state.items.filter(function (item) {
       var itemTags = item.tags || [];
@@ -1069,8 +1080,11 @@
   // ==================================================================
   function openModal(html) { els.modal.innerHTML = html; els.overlay.style.display = 'flex'; }
   var relayBusy = false;
-  function closeModal() { if (relayBusy) return; els.overlay.style.display = 'none'; els.modal.innerHTML = ''; }
-  els.overlay.addEventListener('click', function (e) { if (e.target === els.overlay) closeModal(); });
+  function closeModal() {
+    if (ADD_MODE) { closeAddWindow(); return; }
+    els.overlay.style.display = 'none'; els.modal.innerHTML = '';
+  }
+  els.overlay.addEventListener('click', function (e) { if (e.target === els.overlay && !ADD_MODE) closeModal(); });
 
   function showModalError(msg) {
     var errEl = els.modal.querySelector('.lc-modal-error');
@@ -1097,7 +1111,8 @@
       '<div class="modal-body d-flex flex-column gap-3">' +
         '<div class="lc-modal-error" style="display:none"></div>' +
         '<div><label class="form-label small mb-1">タイトル</label><input type="text" class="form-control form-control-sm lc-input-title" value="' + escapeHtml(item.title) + '" placeholder="例: Node Editor Canvas" /></div>' +
-        '<div><label class="form-label small mb-1">URL</label><input type="text" class="form-control form-control-sm lc-input-url" value="' + escapeHtml(item.url) + '" placeholder="https://..." /></div>' +
+        '<div><label class="form-label small mb-1">URL</label><input type="text" class="form-control form-control-sm lc-input-url" value="' + escapeHtml(item.url) + '" placeholder="https://..." /><div class="lc-dup-note" style="display:none"></div></div>' +
+        (isNew && prefill && prefill.images && prefill.images.length ? '<div><label class="form-label small mb-1">サムネイル(任意)</label><div class="lc-thumbs"></div></div>' : '') +
         '<div><label class="form-label small mb-1">タグ(カンマ区切り、複数可)</label><input type="text" class="form-control form-control-sm lc-input-tags" value="' + escapeHtml((item.tags || []).join(', ')) + '" placeholder="例: Houdini, チュートリアル" />' +
           (suggestionChips ? '<div class="lc-tag-suggestions">' + suggestionChips + '</div>' : '') +
         '</div>' +
@@ -1110,6 +1125,41 @@
     );
 
     var tagsInput = els.modal.querySelector('.lc-input-tags');
+    var urlInput = els.modal.querySelector('.lc-input-url');
+    // 同じURLが登録済みなら知らせる(追加はできる)
+    var dupNote = els.modal.querySelector('.lc-dup-note');
+    function checkDup() {
+      var u = urlInput.value.trim();
+      var hit = u && state.items.find(function (x) { return x.id !== item.id && x.url === u; });
+      dupNote.style.display = hit ? '' : 'none';
+      dupNote.textContent = hit ? 'このURLは登録済みです:「' + hit.title + '」' : '';
+    }
+    urlInput.addEventListener('input', checkDup); checkDup();
+    state.recheckDup = checkDup;
+    // ブックマークレットで拾った画像から選ぶ(読み込めない画像は隠す)
+    var thumbBox = els.modal.querySelector('.lc-thumbs');
+    var chosenThumb = item.thumbnailUrl;
+    if (thumbBox) {
+      chosenThumb = prefill.images[0];
+      thumbBox.innerHTML = '<button type="button" class="lc-thumb lc-thumb-none" data-url="">なし</button>' +
+        prefill.images.map(function (u) { return '<button type="button" class="lc-thumb" data-url="' + escapeHtml(u) + '"><img alt="" referrerpolicy="no-referrer" src="' + escapeHtml(u) + '"></button>'; }).join('');
+      var pick = function (btn) {
+        chosenThumb = btn.getAttribute('data-url') || undefined;
+        thumbBox.querySelectorAll('.lc-thumb').forEach(function (b) { b.classList.toggle('is-selected', b === btn); });
+      };
+      thumbBox.querySelectorAll('.lc-thumb').forEach(function (btn) {
+        btn.addEventListener('click', function () { pick(btn); });
+        var img = btn.querySelector('img');
+        if (img) img.addEventListener('error', function () {
+          btn.style.display = 'none';
+          if (btn.classList.contains('is-selected')) {
+            var next = Array.prototype.find.call(thumbBox.querySelectorAll('.lc-thumb'), function (b) { return b.style.display !== 'none' && b.getAttribute('data-url'); });
+            pick(next || thumbBox.querySelector('.lc-thumb-none'));
+          }
+        });
+      });
+      pick(thumbBox.querySelectorAll('.lc-thumb')[1]);
+    }
     els.modal.querySelectorAll('.lc-tag-suggest').forEach(function (btn) {
       btn.addEventListener('click', function () {
         var tag = btn.getAttribute('data-tag');
@@ -1121,6 +1171,7 @@
     });
 
     els.modal.querySelector('.lc-modal-cancel').addEventListener('click', closeModal);
+    if (ADD_MODE) { els.modal.querySelector('.lc-modal-cancel').textContent = '閉じる'; els.modal.querySelector('.lc-modal-save').textContent = '追加'; }
     els.modal.querySelector('.lc-modal-save').addEventListener('click', function () {
       var title = els.modal.querySelector('.lc-input-title').value.trim();
       var url = els.modal.querySelector('.lc-input-url').value.trim();
@@ -1133,7 +1184,8 @@
 
       tags.forEach(function (t) { if (state.tags.indexOf(t) === -1) state.tags.push(t); });
 
-      var newItem = { id: item.id, title: title, url: url, tags: tags, description: description, thumbnailUrl: item.thumbnailUrl, createdAt: item.createdAt || new Date().toISOString() };
+      var newItem = { id: item.id, title: title, url: url, tags: tags, description: description, thumbnailUrl: chosenThumb, createdAt: item.createdAt || new Date().toISOString() };
+      if (!newItem.thumbnailUrl) delete newItem.thumbnailUrl;
 
       if (isNew) {
         state.items.push(newItem);
@@ -1142,6 +1194,7 @@
         if (idx !== -1) state.items[idx] = newItem;
       }
 
+      if (ADD_MODE) { saveInAddMode(newItem); return; }
       closeModal();
       persistAndRender('保存しました');
     });
@@ -1167,15 +1220,15 @@
   }
 
   function openBookmarkletModal() {
-    var pageUrl = CONFIG.QUICK_ADD_PAGE_URL || (location.origin + location.pathname);
+    // このページ自身を ?lc_add=1 付きで開く(pageId 指定なので、ページ名が変わっても動く)
+    var pageUrl = location.origin + CTX + '/pages/viewpage.action?pageId=' + encodeURIComponent(state.pageId);
     var scanFn = "function(){var out=[];try{var og=document.querySelector('meta[property=\"og:image\"]');if(og&&og.content)out.push(og.content);}catch(e){}var imgs=Array.prototype.slice.call(document.images);imgs.sort(function(a,b){return(b.naturalWidth*b.naturalHeight)-(a.naturalWidth*a.naturalHeight);});for(var i=0;i<imgs.length&&out.length<7;i++){var im=imgs[i];if(im.naturalWidth>=200&&im.naturalHeight>=150&&im.src.indexOf('data:')!==0&&out.indexOf(im.src)===-1){out.push(im.src);}}return out.slice(0,7);}";
-    var bookmarkletCode = "javascript:(function(){var t='" + pageUrl.replace(/'/g, "\\'") + "';var scan=" + scanFn + ";var images=scan();var p='?lc_add=1&lc_title='+encodeURIComponent(document.title)+'&lc_url='+encodeURIComponent(location.href)+'&lc_images='+encodeURIComponent(JSON.stringify(images));window.open(t+p,'_blank','width=520,height=720');})();";
+    var bookmarkletCode = "javascript:(function(){var t='" + pageUrl.replace(/'/g, "\\'") + "';var scan=" + scanFn + ";var images=scan();var p=(t.indexOf('?')<0?'?':'&')+'lc_add=1&lc_title='+encodeURIComponent(document.title)+'&lc_url='+encodeURIComponent(location.href)+'&lc_images='+encodeURIComponent(JSON.stringify(images));window.open(t+p,'_blank','width=520,height=720');})();";
 
     openModal(
       '<div class="modal-header"><h6 class="modal-title mb-0">ブックマークレットを登録</h6></div>' +
       '<div class="modal-body">' +
         '<p class="small text-muted">下のリンクをブラウザのブックマークバーにドラッグ&ドロップしてください。登録したいページでクリックすると、タイトル・URLに加えてページ内の画像候補も一緒に渡され、追加画面でサムネイルを選べます。</p>' +
-        (CONFIG.QUICK_ADD_PAGE_URL ? '' : '<p class="small text-muted"><code>link-collector-quick-add.html</code> を別ページに貼って <code>CONFIG.QUICK_ADD_PAGE_URL</code> に設定すると、一覧全体を読み込まない軽量な追加専用画面が開くようになります。</p>') +
         '<p class="text-center" style="margin:16px 0;"><a href="' + escapeHtml(bookmarkletCode) + '" class="lc-bookmarklet-link" onclick="return false;">このページをリンク集に追加</a></p>' +
         '<p class="small text-muted mb-1">ドラッグがうまくいかない場合(モバイル等)は、下のコードを使ってブックマークを手動作成してください。</p>' +
         '<textarea class="form-control font-monospace small" rows="4" readonly onclick="this.select();">' + escapeHtml(bookmarkletCode) + '</textarea>' +
@@ -1409,65 +1462,17 @@
     if (!state.isOwner || !s.owner) return;
     shareRelayConfig(s);
     if (!s.auto || relayBusy) return;
-    var token = s.public ? '' : lsGet(relayTokenKey());
-    if (!s.public && !token) return;
+    var token = relayToken(s);
+    if (!s.public && !token) { renderSyncBadge('error', 'iPhoneから取り込めません: このPCにトークンが保存されていません'); return; }
     relayBusy = true;
     try {
       var r = await relayRun(s, token, function (msg) { setStatus(msg); });
       if (r.added || r.updated) { renderTagFilterChips(); render(); }
       setStatus(relaySummary(r));
     } catch (e) {
-      setStatus('iPhoneからの自動取込に失敗しました: ' + e.message, true);
+      renderSyncBadge('error', 'iPhoneから取り込めませんでした: ' + e.message);
+      setStatus('iPhoneから取り込めませんでした: ' + e.message, true);
     } finally { relayBusy = false; }
-  }
-
-  function openRelayModal() {
-    if (!state.isOwner) return;
-    var s = relaySettings();
-    var hasToken = !!lsGet(relayTokenKey());
-    openModal('<div class="modal-header"><h6 class="modal-title mb-0">iPhoneから取込</h6></div>' +
-      '<div class="modal-body"><p class="small">Scriptableで保存したGitHubのリンクを、このページに追加します。自動取込をオンにすると、このページを開くたびに新着だけを取り込みます。</p>' +
-      '<label class="form-label">GitHubユーザー / 組織名</label><input class="form-control lc-relay-owner" value="' + escapeHtml(s.owner || '') + '">' +
-      '<label class="form-label mt-2">リポジトリ</label><input class="form-control lc-relay-repo" value="' + escapeHtml(s.repo || 'link-inbox') + '">' +
-      '<label class="form-label mt-2">ブランチ</label><input class="form-control lc-relay-branch" value="' + escapeHtml(s.branch || 'main') + '">' +
-      '<label class="form-label mt-2">読み取りトークン（Contents: Read-only）</label><input type="password" autocomplete="off" class="form-control lc-relay-token" placeholder="' + (hasToken ? '保存済み（変更するときだけ入力）' : 'github_pat_…') + '">' +
-      '<label class="d-flex gap-2 align-items-start mt-2 small"><input type="checkbox" class="lc-relay-auto mt-1"' + (s.auto ? ' checked' : '') + '><span>ページを開いたときに自動で取り込む<br><span class="text-muted">トークンをこのブラウザ(localStorage)に保存します。Confluenceのページには保存しません。</span></span></label>' +
-      '<label class="d-flex gap-2 align-items-start mt-1 small"><input type="checkbox" class="lc-relay-public mt-1"' + (s.public ? ' checked' : '') + '><span>公開リポジトリ（トークン不要）</span></label>' +
-      '<div class="lc-relay-result small mt-2" role="status" style="white-space:pre-wrap"></div>' +
-      '<div class="small text-muted mt-2 lc-relay-usage"></div></div>' +
-      '<div class="modal-footer">' + (hasToken ? '<button class="btn btn-sm btn-outline-secondary lc-relay-forget me-auto">保存したトークンを削除</button>' : '') +
-      '<button class="btn btn-sm btn-outline-secondary lc-relay-close">閉じる</button><button class="btn btn-sm btn-primary lc-relay-run">保存して取り込む</button></div>');
-    var modal = els.modal;
-    var u = state.store.usage();
-    modal.querySelector('.lc-relay-usage').textContent = '同期用ページの使用量: ' + Math.round(u.used / 1024) + ' / ' + Math.round(u.total / 1024) + ' KB（' + u.shards + '個に分割）';
-    var run = modal.querySelector('.lc-relay-run'), close = modal.querySelector('.lc-relay-close');
-    close.addEventListener('click', closeModal);
-    var forget = modal.querySelector('.lc-relay-forget');
-    if (forget) forget.addEventListener('click', function () { lsSet(relayTokenKey(), null); lsSet(relayEtagKey(), null); forget.remove(); modal.querySelector('.lc-relay-token').placeholder = 'github_pat_…'; modal.querySelector('.lc-relay-result').textContent = 'このブラウザからトークンを削除しました。'; });
-    run.addEventListener('click', async function () {
-      var get = function (name) { return modal.querySelector('.lc-relay-' + name).value.trim(); };
-      var c = { owner: get('owner'), repo: get('repo'), branch: get('branch'), auto: modal.querySelector('.lc-relay-auto').checked, public: modal.querySelector('.lc-relay-public').checked };
-      var typed = get('token'); modal.querySelector('.lc-relay-token').value = '';
-      var result = modal.querySelector('.lc-relay-result');
-      if (!/^[A-Za-z0-9-]+$/.test(c.owner) || !/^[A-Za-z0-9_.-]+$/.test(c.repo) || !c.branch) { result.textContent = '設定を確認してください。'; return; }
-      var token = c.public ? '' : (typed || lsGet(relayTokenKey()) || '');
-      if (!c.public && !token) { result.textContent = '読み取りトークンを入力してください。'; return; }
-      if (relayBusy) return;
-      relayBusy = true; run.disabled = true; close.disabled = true;
-      var buttons = [els.btnAdd, els.btnImport, els.btnBookmarklet, els.btnRelay];
-      buttons.forEach(function (b) { b.disabled = true; });
-      try {
-        lsSet(relaySettingsKey(), JSON.stringify(c));
-        shareRelayConfig(c);
-        if (c.auto && typed) lsSet(relayTokenKey(), typed);
-        if (!c.auto) lsSet(relayTokenKey(), null);
-        var r = await relayRun(c, token, function (msg) { result.textContent = msg; });
-        renderTagFilterChips(); render();
-        result.textContent = relaySummary(r) + (c.auto ? '\n次回からはページを開くと自動で取り込みます。' : '');
-        setStatus(relaySummary(r));
-      } catch (e) { result.textContent = e.message; }
-      finally { relayBusy = false; token = ''; typed = ''; run.disabled = false; close.disabled = false; buttons.forEach(function (b) { b.disabled = false; }); }
-    });
   }
 
   function exportJson() {
@@ -1483,9 +1488,9 @@
   els.btnAdd.addEventListener('click', openAddModal);
   els.btnBookmarklet.addEventListener('click', openBookmarkletModal);
   els.btnImport.addEventListener('click', openImportModal);
-  els.btnRelay.addEventListener('click', openRelayModal);
+  els.btnGear.addEventListener('click', openSettingsModal);
   els.btnExport.addEventListener('click', exportJson);
-  els.btnSync.addEventListener('click', openSyncModal);
+  els.btnSync.addEventListener('click', function () { runFullSync(); });
 
   // ==================================================================
   // 初期化
@@ -1505,12 +1510,13 @@
     if (state.legacyView) { label = '旧データを表示中'; cls = 'is-warn'; }
     else if (syncMode === 'checking') label = '同期を確認中…';
     else if (syncMode === 'sending') label = '送信中…';
-    else if (syncMode === 'error') { label = pending ? '未送信 ' + pending + '件' : '同期できません'; cls = 'is-warn'; }
+    else if (syncMode === 'importing') label = 'iPhoneから取込中…';
+    else if (syncMode === 'error') { label = pending ? '未送信 ' + pending + '件' : '同期エラー'; cls = 'is-warn'; }
     else if (pending) { label = '未送信 ' + pending + '件'; cls = 'is-warn'; }
     else if (v.updatedAt) label = '同期済み ' + fmtTime(v.updatedAt);
     els.syncLabel.textContent = label;
     els.btnSync.className = 'lc-btn lc-btn-sync ' + cls;
-    els.btnSync.title = syncMode === 'error' && syncMsg ? syncMsg : 'PC間の同期（同期用ページ: ' + state.syncPageId + '）';
+    els.btnSync.title = syncMode === 'error' && syncMsg ? syncMsg : 'PC間の同期と iPhone からの取込（同期用ページ: ' + state.syncPageId + '）';
   }
 
   function propUrl(pageId, key) { return CTX + '/rest/api/content/' + encodeURIComponent(pageId) + '/property' + (key ? '/' + encodeURIComponent(key) : ''); }
@@ -1531,7 +1537,7 @@
     if (!res.ok && res.status !== 404) throw new Error('Confluence HTTP ' + res.status);
   }
   var POINTER_KEY = 'link-collector-sync';
-  // 追加用ポップアップが同期用ページを見つけられるように、本体ページに小さな目印を置く
+  // 旧版(v4.0.x)の追加用ページが同期用ページを見つけられるように、本体ページに小さな目印を置く
   async function ensurePointer() {
     if (state.syncPageId === String(state.pageId)) return;
     try {
@@ -1587,13 +1593,70 @@
     } catch (e) { renderSyncBadge('error', e.message); throw e; }
   }
 
-  function openSyncModal() {
+  function relayToken(s) { return s && s.public ? '' : (lsGet(relayTokenKey()) || ''); }
+  function relayStateLabel() {
+    var s = relaySettings();
+    if (!state.isOwner) return '本人(' + (CONFIG.OWNER_USERNAME || '未設定') + ')のときだけ';
+    if (!s.owner) return '未設定';
+    return s.owner + '/' + (s.repo || 'link-inbox') + (s.auto ? '・開いたときも自動' : '');
+  }
+
+  // 「同期」ボタン: PC間の同期 → iPhone からの取込(設定済みのとき)をまとめて行う。
+  // iPhone の設定があるのに取り込めなかったときはエラーとして表示する。
+  var fullSyncBusy = false;
+  async function runFullSync(opts) {
+    if (fullSyncBusy || ADD_MODE) return null;
+    fullSyncBusy = true; els.btnSync.disabled = true;
+    var done = [], errs = [];
+    try {
+      try {
+        var r = await syncNow(opts);
+        done.push(r.empty ? 'PC間: データなし' : (r.pulled ? 'PC間: ' + r.pulled + '個の領域を更新' : 'PC間: 最新'));
+      } catch (e) { errs.push('PC間の同期に失敗しました: ' + e.message); }
+      var s = relaySettings();
+      if (state.isOwner && s.owner) {
+        var token = relayToken(s);
+        if (!s.public && !token) errs.push('iPhoneから取り込めません: このPCにトークンが保存されていません（歯車から設定）');
+        else if (!relayBusy) {
+          relayBusy = true; renderSyncBadge('importing');
+          try {
+            var rr = await relayRun(s, token, function (msg) { setStatus(msg); });
+            if (rr.added || rr.updated) { renderTagFilterChips(); render(); }
+            done.push(relaySummary(rr));
+          } catch (e) { errs.push('iPhoneから取り込めませんでした: ' + e.message); }
+          finally { relayBusy = false; }
+        }
+      }
+      renderSyncBadge(errs.length ? 'error' : 'idle', errs.join(' / '));
+      if (errs.length) setStatus(errs.concat(done).join(' / '), true);
+      else setStatus('同期しました（' + done.join('・') + '）');
+      return { done: done, errors: errs };
+    } finally { fullSyncBusy = false; els.btnSync.disabled = false; }
+  }
+
+  // 歯車: 同期の状態と、iPhone からの取込の設定(オプション)
+  function openSettingsModal() {
     var v = state.store.view(), u = state.store.usage(), meta = state.store.meta();
     var separate = state.syncPageId !== String(state.pageId);
     var migrated = separate && meta.migratedFrom && meta.migratedFrom[state.pageId];
+    var s = relaySettings(), hasToken = !!lsGet(relayTokenKey());
     var row = function (k, val) { return '<div class="lc-sync-row"><span>' + k + '</span><b>' + escapeHtml(val) + '</b></div>'; };
-    openModal('<div class="modal-header"><h6 class="modal-title mb-0">PC間の同期</h6></div>' +
-      '<div class="modal-body"><p class="small">一覧はこの PC の保存領域(IndexedDB)からすぐ表示し、同期用ページの「最終同期日時」がこの PC の記録と違うときだけ、変わった部分を読み込みます。</p>' +
+    var iphone = state.isOwner ?
+      '<h6 class="lc-set-h">iPhone からの取込（オプション）</h6>' +
+      '<p class="small text-muted mb-2">設定すると「同期」ボタンで GitHub（Scriptable の保存先）の新着もまとめて取り込みます。取り込めなかったときはエラーを表示します。</p>' +
+      '<div class="lc-set-grid">' +
+        '<label class="form-label small mb-0">GitHub ユーザー / 組織<input class="form-control form-control-sm lc-relay-owner" value="' + escapeHtml(s.owner || '') + '" placeholder="kojing"></label>' +
+        '<label class="form-label small mb-0">リポジトリ<input class="form-control form-control-sm lc-relay-repo" value="' + escapeHtml(s.repo || 'link-inbox') + '"></label>' +
+        '<label class="form-label small mb-0">ブランチ<input class="form-control form-control-sm lc-relay-branch" value="' + escapeHtml(s.branch || 'main') + '"></label>' +
+      '</div>' +
+      '<label class="d-flex gap-2 align-items-start mt-2 small"><input type="checkbox" class="lc-relay-public mt-1"' + (s.public ? ' checked' : '') + '><span>公開リポジトリ（トークン不要）</span></label>' +
+      '<label class="form-label small mt-1 mb-0 lc-token-field">読み取りトークン（Contents: Read-only・この PC のブラウザにだけ保存）<input type="password" autocomplete="off" class="form-control form-control-sm lc-relay-token" placeholder="' + (hasToken ? '保存済み（変更するときだけ入力）' : 'github_pat_…') + '"></label>' +
+      '<label class="d-flex gap-2 align-items-start mt-2 small"><input type="checkbox" class="lc-relay-auto mt-1"' + (s.auto ? ' checked' : '') + '><span>ページを開いたときも自動で取り込む</span></label>' +
+      '<p class="small text-muted mb-0 mt-1">トークン以外の設定は同期用ページにも保存され、別の PC でも使われます。リポジトリを空にして保存すると取込をやめます。</p>'
+      : '<h6 class="lc-set-h">iPhone からの取込</h6><p class="small text-muted mb-0">本人（' + escapeHtml(CONFIG.OWNER_USERNAME || '未設定') + '）でログインしたときだけ設定・実行できます。</p>';
+    openModal('<div class="modal-header"><h6 class="modal-title mb-0">設定</h6></div>' +
+      '<div class="modal-body">' +
+      '<h6 class="lc-set-h">PC間の同期</h6>' +
       '<div class="lc-sync-table">' +
         row('同期用ページ', separate ? 'ID ' + state.syncPageId : 'このページ（ID ' + state.syncPageId + '）') +
         row('最終同期日時', fmtTime(v.updatedAt)) +
@@ -1602,30 +1665,37 @@
         row('この PC の保存先', state.store.cacheKind() === 'indexeddb' ? 'IndexedDB' : '一時保存（このタブのみ）') +
         row('使用量', Math.round(u.used / 1024) + ' / ' + Math.round(u.total / 1024) + ' KB（' + u.shards + '個に分割）') +
         row('ログイン中', userLabel(state.user) + (state.isOwner ? '（本人）' : '（閲覧のみ）')) +
-        row('iPhoneからの取込', relayStateLabel()) +
+        row('iPhone からの取込', relayStateLabel()) +
       '</div>' +
-      (syncMode === 'error' && syncMsg ? '<div class="small mt-2 lc-sync-err">' + escapeHtml(syncMsg) + '</div>' : '') +
-      (!separate && state.isOwner ? '<p class="small text-muted mt-2">件数が多いときは、埋め込みHTMLの SYNC_PAGE_ID に同期専用ページのIDを書くと、このページ自体が軽くなります。</p>' : '') +
-      '<div class="lc-sync-result small mt-2" role="status" style="white-space:pre-wrap"></div></div>' +
-      '<div class="modal-footer">' +
-        (migrated && state.isOwner ? '<button class="btn btn-sm btn-outline-danger lc-sync-cleanup me-auto">本体ページの旧データを削除</button>' : '') +
+      '<div class="d-flex gap-2 flex-wrap mt-2">' +
         '<button class="btn btn-sm btn-outline-secondary lc-sync-full">すべて読み直す</button>' +
-        '<button class="btn btn-sm btn-outline-secondary lc-sync-close">閉じる</button>' +
-        '<button class="btn btn-sm btn-primary lc-sync-run">今すぐ同期</button></div>');
-    var modal = els.modal, out = modal.querySelector('.lc-sync-result');
-    modal.querySelector('.lc-sync-close').addEventListener('click', closeModal);
-    function go(opts, label) {
-      out.textContent = label;
-      var lines = [];
-      syncNow(opts).then(function (r) {
-        lines.push('PC間: ' + (r.empty ? '同期用ページにはまだデータがありません' : (r.pulled ? r.pulled + '個の領域を読み込みました' : '最新です（変更はありません）')));
-      }, function (e) { lines.push('PC間: 同期できませんでした: ' + e.message); })
-        .then(function () { out.textContent = lines.join('\n') + '\niPhone: 確認中…'; return relayNow(); })
-        .then(function (msg) { lines.push('iPhone: ' + msg); out.textContent = lines.join('\n'); });
-    }
-    modal.querySelector('.lc-sync-run').addEventListener('click', function () { go(null, '確認中…'); });
-    modal.querySelector('.lc-sync-full').addEventListener('click', function () { go({ full: true }, 'すべて読み直しています…'); });
-    var cleanup = modal.querySelector('.lc-sync-cleanup');
+        (migrated && state.isOwner ? '<button class="btn btn-sm btn-outline-danger lc-sync-cleanup">本体ページの旧データを削除</button>' : '') +
+      '</div>' +
+      (!separate && state.isOwner ? '<p class="small text-muted mt-2 mb-0">件数が多いときは、埋め込みHTMLの SYNC_PAGE_ID に同期専用ページのIDを書くと、このページ自体が軽くなります。</p>' : '') +
+      '<hr class="my-3">' + iphone +
+      '<div class="lc-set-result small mt-2" role="status" style="white-space:pre-wrap"></div></div>' +
+      '<div class="modal-footer">' +
+        (state.isOwner && hasToken ? '<button class="btn btn-sm btn-outline-secondary lc-relay-forget me-auto">トークンを削除</button>' : '') +
+        '<button class="btn btn-sm btn-outline-secondary lc-set-close">閉じる</button>' +
+        (state.isOwner ? '<button class="btn btn-sm btn-primary lc-set-save">保存して同期</button>' : '') +
+      '</div>');
+    var modal = els.modal, out = modal.querySelector('.lc-set-result');
+    var q = function (c) { return modal.querySelector(c); };
+    q('.lc-set-close').addEventListener('click', closeModal);
+    var pub = q('.lc-relay-public'), tokenField = q('.lc-token-field');
+    function syncTokenField() { if (pub && tokenField) tokenField.style.display = pub.checked ? 'none' : ''; }
+    if (pub) { pub.addEventListener('change', syncTokenField); syncTokenField(); }
+    q('.lc-sync-full').addEventListener('click', function () {
+      out.textContent = 'すべて読み直しています…';
+      syncNow({ full: true }).then(function (r) { out.textContent = r.empty ? '同期用ページにはまだデータがありません' : r.pulled + '個の領域を読み直しました'; },
+        function (e) { out.textContent = '読み直せませんでした: ' + e.message; });
+    });
+    var forget = q('.lc-relay-forget');
+    if (forget) forget.addEventListener('click', function () {
+      lsSet(relayTokenKey(), null); lsSet(relayEtagKey(), null); forget.remove();
+      q('.lc-relay-token').placeholder = 'github_pat_…'; out.textContent = 'この PC に保存したトークンを削除しました。';
+    });
+    var cleanup = q('.lc-sync-cleanup');
     if (cleanup) cleanup.addEventListener('click', async function () {
       if (!cleanup.dataset.armed) { cleanup.dataset.armed = '1'; cleanup.textContent = 'もう一度押すと削除（元に戻せません）'; out.textContent = '同期用ページに移した後の、本体ページ側の古い Content Property(link-collector-data と -00〜-15)を削除します。'; return; }
       cleanup.disabled = true; out.textContent = '削除中…';
@@ -1635,29 +1705,28 @@
         out.textContent = '本体ページの旧データを削除しました。'; cleanup.remove();
       } catch (e) { out.textContent = '削除に失敗しました: ' + e.message; cleanup.disabled = false; }
     });
-  }
-
-  function relayStateLabel() {
-    var s = relaySettings();
-    if (!state.isOwner) return '本人(' + (CONFIG.OWNER_USERNAME || '未設定') + ')のときだけ';
-    if (!s.owner) return '未設定';
-    return s.owner + '/' + (s.repo || 'link-inbox') + (s.auto ? '・自動' : '・手動');
-  }
-  // 「今すぐ同期」から: 自動取込がオフでも、設定済みなら iPhone の新着も取り込む
-  async function relayNow() {
-    var s = relaySettings();
-    if (!state.isOwner) return CONFIG.OWNER_USERNAME ? '本人(' + CONFIG.OWNER_USERNAME + ')でログインしたときだけ取り込みます（ログイン中: ' + userLabel(state.user) + '）' : '埋め込みHTMLの OWNER_USERNAME が空です';
-    if (!s.owner) return '未設定です。ツールバーの「iPhoneから取込」で設定してください';
-    var token = s.public ? '' : lsGet(relayTokenKey());
-    if (!s.public && !token) return 'トークンが保存されていません（公開リポジトリなら「公開リポジトリ（トークン不要）」にチェック）';
-    if (relayBusy) return '取込中です';
-    relayBusy = true;
-    try {
-      var r = await relayRun(s, token, function (msg) { setStatus(msg); });
-      if (r.added || r.updated) { renderTagFilterChips(); render(); }
-      var msg = relaySummary(r); setStatus(msg); return msg;
-    } catch (e) { setStatus('iPhoneからの取込に失敗しました: ' + e.message, true); return '失敗: ' + e.message; }
-    finally { relayBusy = false; }
+    var save = q('.lc-set-save');
+    if (save) save.addEventListener('click', async function () {
+      var get = function (name) { return q('.lc-relay-' + name).value.trim(); };
+      var c = { owner: get('owner'), repo: get('repo'), branch: get('branch') || 'main', auto: q('.lc-relay-auto').checked, public: pub.checked };
+      var typed = get('token'); q('.lc-relay-token').value = '';
+      if (!c.owner || !c.repo) {
+        // 取込をやめる
+        lsSet(relaySettingsKey(), JSON.stringify({ owner: '', repo: '', branch: 'main', auto: false, public: false }));
+        state.store.mutateMeta(function (m) { if (!m.relayConfig) return { changed: false }; delete m.relayConfig; }).catch(function () {});
+        out.textContent = 'iPhone からの取込をオフにしました。'; return;
+      }
+      if (!/^[A-Za-z0-9-]+$/.test(c.owner) || !/^[A-Za-z0-9_.-]+$/.test(c.repo)) { out.textContent = 'ユーザー名とリポジトリ名を確認してください。'; return; }
+      if (!c.public && !typed && !lsGet(relayTokenKey())) { out.textContent = '読み取りトークンを入力するか、「公開リポジトリ」にチェックしてください。'; return; }
+      lsSet(relaySettingsKey(), JSON.stringify(c));
+      if (typed) lsSet(relayTokenKey(), typed);
+      shareRelayConfig(c);
+      save.disabled = true; out.textContent = '保存しました。同期しています…';
+      try {
+        var r = await runFullSync();
+        out.textContent = r ? (r.errors.concat(r.done).join('\n')) : '同期中です';
+      } finally { save.disabled = false; typed = ''; }
+    });
   }
 
   // iPhone(GitHub)からの取込は、表示と PC 間同期が終わってから少し後に
@@ -1666,6 +1735,57 @@
       var idle = window.requestIdleCallback || function (fn) { return setTimeout(fn, 0); };
       idle(function () { relayAuto(); }, { timeout: 5000 });
     }, Math.max(0, +CONFIG.RELAY_DELAY_MS || 0));
+  }
+
+  // ---- ?lc_add=1(ブックマークレット)で開いたとき: 追加フォームだけ ----
+  function addModeMessage(html, isError) {
+    openModal('<div class="modal-header"><h6 class="modal-title mb-0">リンク集に追加</h6></div>' +
+      '<div class="modal-body"><div class="lc-add-msg' + (isError ? ' is-error' : '') + '">' + html + '</div></div>' +
+      '<div class="modal-footer"><button class="btn btn-sm btn-outline-secondary lc-add-close">閉じる</button>' +
+      '<a class="btn btn-sm btn-primary" href="' + escapeHtml(listUrl()) + '" target="_blank" rel="noopener">一覧を開く</a></div>');
+    els.modal.querySelector('.lc-add-close').addEventListener('click', closeAddWindow);
+  }
+  function listUrl() {
+    var u = new URL(location.href);
+    ['lc_add', 'lc_title', 'lc_url', 'lc_images'].forEach(function (k) { u.searchParams.delete(k); });
+    return u.toString();
+  }
+  function closeAddWindow() {
+    window.close();
+    // スクリプトで開いたウインドウでなければ閉じられないので、一覧へ戻る
+    setTimeout(function () { location.href = listUrl(); }, 150);
+  }
+  async function initAddMode(local, userP) {
+    if (local) { state.items = local.items.map(migrateItem); state.tags = local.tags || DEFAULT_TAGS.slice(); takeSnap(); }
+    var user = await userP;
+    state.user = user;
+    if (!user || user.type === 'anonymous') { addModeMessage('Confluence のログイン情報を取得できませんでした。ログインしてから開き直してください。', true); return; }
+    if (!isOwnerUser(user)) { addModeMessage('追加は本人のみできます（ログイン中: ' + escapeHtml(userLabel(user)) + ' / 設定: ' + escapeHtml(CONFIG.OWNER_USERNAME || '未設定') + '）。', true); return; }
+    if (isAddDisabledHere()) { addModeMessage('このページでは編集機能が無効化されています。', true); return; }
+    state.isOwner = true;
+    openAddModal(getBookmarkletPrefill());
+    // 裏で最新を確認(重複チェックとタグ候補のため)。一覧は描かない
+    state.store.pull().then(function (r) {
+      if (r.changed || !(local && local.hasData)) { state.items = r.view.items.map(migrateItem); state.tags = r.view.tags || state.tags; takeSnap(); }
+      if (state.recheckDup) state.recheckDup();
+    }).catch(function (e) { console.warn('[link-collector]', e); });
+  }
+  function saveInAddMode(newItem) {
+    state.items.push(newItem);
+    var btn = els.modal.querySelector('.lc-modal-save'); if (btn) btn.disabled = true;
+    commitLocal().then(function () {
+      addModeMessage('<b>追加しました</b><br><span class="text-muted">「' + escapeHtml(newItem.title) + '」</span><br><span class="lc-add-sub">同期しています…</span>');
+      return pushNow().then(function () {
+        addModeMessage('<b>追加しました</b><br><span class="text-muted">「' + escapeHtml(newItem.title) + '」</span>');
+        if (window.opener) setTimeout(function () { window.close(); }, 1200);
+      }, function (e) {
+        addModeMessage('<b>この PC に保存しました</b><br><span class="text-muted">「' + escapeHtml(newItem.title) + '」</span><br><span class="lc-add-sub">同期できなかったため、一覧ページを開いたときに送ります（' + escapeHtml(e.message) + '）</span>');
+      });
+    }).catch(function (e) {
+      state.items.pop();
+      if (btn) btn.disabled = false;
+      showModalError('保存できませんでした: ' + e.message);
+    });
   }
 
   // ==================================================================
@@ -1688,6 +1808,7 @@
     if (local && local.hasData) { applyView(local); setStatus(''); }
     else { setStatus('読み込み中...'); renderSyncBadge(); }
 
+    if (ADD_MODE) return initAddMode(local, userP);
     var user = await userP;
     state.user = user;
     var isRealOwner = isOwnerUser(user);
@@ -1697,9 +1818,6 @@
     if (state.isOwner && state.items.length) render(); // 編集ボタンを出すため描き直す
     if (isRealOwner && isAddDisabledHere()) setStatus('このページ(スペース/ドメイン/URL)では編集機能が無効化されています');
 
-    var prefill = getBookmarkletPrefill();
-    if (prefill && state.isOwner) openAddModal(prefill);
-    else if (prefill) setStatus('ブックマークレットからの登録は本人のみ利用できます', true);
 
     // 2) 同期用ページの索引だけ確認 → 最終同期日時が違えば、変わった領域だけ読む
     try {
@@ -1733,7 +1851,7 @@
     }
     if (!state.items.length && !els.status.textContent) setStatus('リンクがまだ登録されていません');
 
-    // 同じ PC の別タブ(追加用ポップアップ等)で変わったら表示を更新
+    // 同じ PC の別タブ(ブックマークレットの追加ウインドウ等)で変わったら表示を更新
     var reloadTimer = null;
     state.store.onChange(function () {
       clearTimeout(reloadTimer);
@@ -1747,7 +1865,7 @@
     });
 
     // 3) iPhone からの取込は後で
-    if (!prefill) scheduleRelay();
+    scheduleRelay();
   }
 
   // デザイン: BIZ UDPゴシック / 白いカードと細い罫線 / タグは色の点で識別 / 主要操作だけインディゴ
@@ -1767,6 +1885,23 @@
       '.lc-toolbar-spacer { flex:1 1 auto; }',
       '.lc-count { font-size:12px; color:var(--lc-muted); white-space:nowrap; font-variant-numeric:tabular-nums; }',
       '.lc-toolbar-actions { display:flex; gap:6px; flex-wrap:wrap; }',
+      '.lc-app.is-addmode { display:none; }',
+      '.lc-modal-overlay.is-page { position:static; inset:auto; display:block !important; background:none; -webkit-backdrop-filter:none; backdrop-filter:none; padding:24px 16px 40px; z-index:auto; }',
+      '.lc-modal-overlay.is-page .modal-dialog { margin:0 auto; max-width:480px; }',
+      '.lc-modal-overlay.is-page .modal-content { max-height:none; box-shadow:0 1px 2px rgba(16,18,24,.04); }',
+      '.lc-thumbs { display:flex; gap:8px; flex-wrap:wrap; }',
+      '.lc-thumb { padding:0; width:76px; height:52px; border:1px solid var(--lc-line); border-radius:10px; overflow:hidden; background:var(--lc-canvas); cursor:pointer; display:flex; align-items:center; justify-content:center; font-size:11.5px; color:var(--lc-muted); transition:border-color .15s, box-shadow .15s; }',
+      '.lc-thumb img { width:100%; height:100%; object-fit:cover; display:block; }',
+      '.lc-thumb:hover { border-color:var(--lc-line-strong); }',
+      '.lc-thumb.is-selected { border-color:var(--lc-accent); box-shadow:0 0 0 2px var(--lc-accent); }',
+      '.lc-thumb-none.is-selected { color:var(--lc-accent-ink); background:var(--lc-accent-soft); }',
+      '.lc-dup-note { margin-top:6px; font-size:12px; color:#A66300; background:#FFF8EE; border:1px solid #F0D3A8; border-radius:8px; padding:4px 8px; }',
+      '.lc-add-msg { font-size:14px; line-height:1.7; } .lc-add-msg.is-error { color:var(--lc-danger); } .lc-add-sub { font-size:12px; color:var(--lc-muted); }',
+      '.lc-btn.lc-btn-icon { padding-left:9px; padding-right:9px; }',
+      '.lc-set-h { font-size:13px; font-weight:700; color:var(--lc-ink); margin:0 0 8px; }',
+      '.lc-set-grid { display:grid; grid-template-columns:1fr 1fr 90px; gap:8px; }',
+      '.lc-set-grid input { margin-top:4px; }',
+      '@media (max-width:520px) { .lc-set-grid { grid-template-columns:1fr; } }',
       '.lc-btn.lc-btn-sync.is-warn, .lc-btn.lc-btn-sync.is-warn:hover { color:#A66300; border-color:#F0D3A8; background:#FFF8EE; }',
       '.lc-sync-table { display:grid; gap:2px; border:1px solid var(--lc-line); border-radius:12px; padding:8px 12px; font-size:12.5px; }',
       '.lc-sync-row { display:flex; justify-content:space-between; gap:12px; padding:3px 0; }',
