@@ -1,5 +1,5 @@
 /*!
- * リンク集 for Confluence (Server / Data Center) — 本体 v4.2.3
+ * リンク集 for Confluence (Server / Data Center) — 本体 v4.2.4
  *
  * 使い方: このファイルをConfluenceのページに添付し、link-collector.embed.html の内容を
  *         本体ページの HTML マクロに貼る。設定は埋め込みHTML側に書くので、このファイルは編集不要。
@@ -30,7 +30,7 @@
     '要確認'
   ];
 
-  var VERSION = '4.2.3';
+  var VERSION = '4.2.4';
   // 設定は埋め込みHTML側の window.LINK_COLLECTOR_CONFIG に書く(このファイルは全ページ共通・編集不要)
   var CONFIG = {
     OWNER_USERNAME: '',                  // 自分のConfluenceユーザー名(一致する人だけ編集UIを表示)
@@ -711,6 +711,9 @@
   hostEl.setAttribute('data-bs-theme', 'light');
   // ?lc_add=1 で開いたとき(ブックマークレット)は、一覧を出さずに追加フォームだけを全面に表示する
   var ADD_MODE = new URLSearchParams(location.search).get('lc_add') === '1';
+  // ブックマークレットから渡されたタイトル・URL・画像は、読み込んだ直後に控えておく。
+  // Confluence が途中でアドレスバーを書き換える(クエリを消す)ことがあり、後で読むと空になるため
+  var BOOT_SEARCH = location.search;
 
   // ブラウザのタブのアイコン: 一覧は緑地に白いしおり、追加画面は白い「+」。
   // Confluence のアイコンの代わりに出すので、タブが並んでもリンク集のページだと分かる
@@ -907,7 +910,7 @@
   }
 
   function getBookmarkletPrefill() {
-    var params = new URLSearchParams(location.search);
+    var params = new URLSearchParams(BOOT_SEARCH);
     if (params.get('lc_add') !== '1') return null;
     var images = [];
     try { images = JSON.parse(params.get('lc_images') || '[]'); } catch (e) {}
@@ -1285,8 +1288,12 @@
   function openBookmarkletModal() {
     // このページ自身を ?lc_add=1 付きで開く(pageId 指定なので、ページ名が変わっても動く)
     var pageUrl = location.origin + CTX + '/pages/viewpage.action?pageId=' + encodeURIComponent(state.pageId);
-    var scanFn = "function(){var out=[];try{var og=document.querySelector('meta[property=\"og:image\"]');if(og&&og.content)out.push(og.content);}catch(e){}var imgs=Array.prototype.slice.call(document.images);imgs.sort(function(a,b){return(b.naturalWidth*b.naturalHeight)-(a.naturalWidth*a.naturalHeight);});for(var i=0;i<imgs.length&&out.length<7;i++){var im=imgs[i];if(im.naturalWidth>=200&&im.naturalHeight>=150&&im.src.indexOf('data:')!==0&&out.indexOf(im.src)===-1){out.push(im.src);}}return out.slice(0,7);}";
-    var bookmarkletCode = "javascript:(function(){var t='" + pageUrl.replace(/'/g, "\\'") + "';var scan=" + scanFn + ";var images=scan();var p=(t.indexOf('?')<0?'?':'&')+'lc_add=1&lc_title='+encodeURIComponent(document.title)+'&lc_url='+encodeURIComponent(location.href)+'&lc_images='+encodeURIComponent(JSON.stringify(images));window.open(t+p,'_blank','width=520,height=720');})();";
+    // 画像候補: og:image / twitter:image / 大きい画像。相対URLは絶対URLに直し、長すぎるURL・data: は除く
+    var scanFn = "function(){var out=[];function add(u){try{u=new URL(u,location.href).href;}catch(e){return;}if(/^https?:/.test(u)&&u.length<=600&&out.indexOf(u)<0)out.push(u);}" +
+      "['meta[property=\"og:image:secure_url\"]','meta[property=\"og:image\"]','meta[name=\"og:image\"]','meta[name=\"twitter:image\"]','meta[name=\"twitter:image:src\"]','meta[property=\"twitter:image\"]'].forEach(function(q){var m=document.querySelector(q);if(m&&m.content)add(m.content);});" +
+      "var imgs=Array.prototype.slice.call(document.images).filter(function(im){return im.naturalWidth>=200&&im.naturalHeight>=120&&(im.currentSrc||im.src);});imgs.sort(function(a,b){return(b.naturalWidth*b.naturalHeight)-(a.naturalWidth*a.naturalHeight);});" +
+      "for(var i=0;i<imgs.length&&out.length<6;i++)add(imgs[i].currentSrc||imgs[i].src);return out.slice(0,6);}";
+    var bookmarkletCode = "javascript:(function(){var t='" + pageUrl.replace(/'/g, "\\'") + "';var scan=" + scanFn + ";var images=[];try{images=scan();}catch(e){}var ti=(document.title||'').slice(0,300);var mk=function(){return t+(t.indexOf('?')<0?'?':'&')+'lc_add=1&lc_title='+encodeURIComponent(ti)+'&lc_url='+encodeURIComponent(location.href)+'&lc_images='+encodeURIComponent(JSON.stringify(images));};var u=mk();while(u.length>6000&&images.length){images.pop();u=mk();}window.open(u,'_blank','width=520,height=720');})();";
 
     openModal(
       '<div class="modal-header"><h6 class="modal-title mb-0">ブックマークレットを登録</h6></div>' +
@@ -1923,7 +1930,9 @@
     if (!isOwnerUser(user)) { addModeMessage('追加は本人のみできます（ログイン中: ' + escapeHtml(userLabel(user)) + ' / 設定: ' + escapeHtml(CONFIG.OWNER_USERNAME || '未設定') + '）。', true); return; }
     if (isAddDisabledHere()) { addModeMessage('このページでは編集機能が無効化されています。', true); return; }
     state.isOwner = true;
-    openAddModal(getBookmarkletPrefill());
+    var pre = getBookmarkletPrefill();
+    openAddModal(pre);
+    if (pre && !pre.url && !pre.title) showModalError('ページの情報を受け取れませんでした。古いブックマークレットかもしれません。一覧ページの「ブックマークレット」から登録し直してください。');
     // 裏で最新を確認(重複チェックとタグ候補のため)。一覧は描かない
     state.store.pull().then(function (r) {
       if (r.changed || !(local && local.hasData)) { state.items = r.view.items.map(migrateItem); state.tags = r.view.tags || state.tags; takeSnap(); }
