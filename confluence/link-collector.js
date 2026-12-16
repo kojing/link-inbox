@@ -1,5 +1,5 @@
 /*!
- * リンク集 for Confluence (Server / Data Center) — 本体 v4.2.4
+ * リンク集 for Confluence (Server / Data Center) — 本体 v4.2.5
  *
  * 使い方: このファイルをConfluenceのページに添付し、link-collector.embed.html の内容を
  *         本体ページの HTML マクロに貼る。設定は埋め込みHTML側に書くので、このファイルは編集不要。
@@ -30,7 +30,7 @@
     '要確認'
   ];
 
-  var VERSION = '4.2.4';
+  var VERSION = '4.2.5';
   // 設定は埋め込みHTML側の window.LINK_COLLECTOR_CONFIG に書く(このファイルは全ページ共通・編集不要)
   var CONFIG = {
     OWNER_USERNAME: '',                  // 自分のConfluenceユーザー名(一致する人だけ編集UIを表示)
@@ -775,11 +775,12 @@
       '<span class="lc-count"></span>' +
       '<div class="lc-toolbar-spacer"></div>' +
       '<div class="lc-toolbar-actions">' +
-        '<button class="lc-btn lc-btn-sync" title="PC間の同期と iPhone からの取込">' + ICON.sync + '<span class="lc-sync-label">同期</span></button>' +
-        '<button class="lc-btn lc-btn-bookmarklet" style="display:none">' + ICON.bookmark + '<span>ブックマークレット</span></button>' +
-        '<button class="lc-btn lc-btn-import" style="display:none">' + ICON.importI + '<span>インポート</span></button>' +
-        '<button class="lc-btn lc-btn-export" style="display:none">' + ICON.exportI + '<span>エクスポート</span></button>' +
-        '<button class="lc-btn lc-btn-primary lc-btn-add" style="display:none">' + ICON.plus + '<span>追加</span></button>' +
+        // ボタンはアイコンのみ。名前はマウスを乗せると出る(title)・読み上げ用(aria-label)
+        '<button class="lc-btn lc-btn-icon lc-btn-sync" title="同期">' + ICON.sync + '<i class="lc-sync-dot" aria-hidden="true"></i><span class="lc-sr-only lc-sync-label">同期</span></button>' +
+        '<button class="lc-btn lc-btn-icon lc-btn-bookmarklet" style="display:none" title="ブックマークレット" aria-label="ブックマークレット">' + ICON.bookmark + '</button>' +
+        '<button class="lc-btn lc-btn-icon lc-btn-import" style="display:none" title="インポート（JSON）" aria-label="インポート">' + ICON.importI + '</button>' +
+        '<button class="lc-btn lc-btn-icon lc-btn-export" style="display:none" title="エクスポート（JSON）" aria-label="エクスポート">' + ICON.exportI + '</button>' +
+        '<button class="lc-btn lc-btn-icon lc-btn-primary lc-btn-add" style="display:none" title="リンクを追加" aria-label="リンクを追加">' + ICON.plus + '</button>' +
         '<button class="lc-btn lc-btn-icon lc-btn-gear" title="設定（同期・iPhone取込）" aria-label="設定">' + ICON.gear + '</button>' +
       '</div>' +
     '</div>' +
@@ -1606,17 +1607,19 @@
     if (mode !== undefined) { syncMode = mode; syncMsg = msg || ''; }
     if (!state.store) return;
     var pending = state.store.pending(), v = state.store.view();
-    var label = '同期', cls = '';
+    var label = '同期', cls = '', dot = '';
     if (state.legacyView) { label = '旧データを表示中'; cls = 'is-warn'; }
-    else if (syncMode === 'checking') label = '同期を確認中…';
-    else if (syncMode === 'sending') label = '送信中…';
-    else if (syncMode === 'importing') label = 'iPhoneから取込中…';
-    else if (syncMode === 'error') { label = pending ? '未送信 ' + pending + '件' : '同期エラー'; cls = 'is-warn'; }
-    else if (pending) { label = '未送信 ' + pending + '件'; cls = 'is-warn'; }
-    else if (v.updatedAt) label = '同期済み ' + fmtTime(v.updatedAt);
+    else if (syncMode === 'checking') { label = '同期を確認中…'; cls = 'is-busy'; }
+    else if (syncMode === 'sending') { label = '送信中…'; cls = 'is-busy'; }
+    else if (syncMode === 'importing') { label = 'iPhoneから取込中…'; cls = 'is-busy'; }
+    else if (syncMode === 'error') { label = pending ? '同期エラー（未送信 ' + pending + '件）' : '同期エラー'; cls = 'is-error'; dot = pending ? String(pending) : '!'; }
+    else if (pending) { label = '未送信 ' + pending + '件'; cls = 'is-warn'; dot = String(pending); }
+    else if (v.updatedAt) { label = '同期済み ' + fmtTime(v.updatedAt); cls = 'is-ok'; }
     els.syncLabel.textContent = label;
-    els.btnSync.className = 'lc-btn lc-btn-sync ' + cls;
-    els.btnSync.title = syncMode === 'error' && syncMsg ? syncMsg : 'PC間の同期と iPhone からの取込（同期用ページ: ' + state.syncPageId + '）';
+    els.btnSync.className = 'lc-btn lc-btn-icon lc-btn-sync ' + cls;
+    var dotEl = els.btnSync.querySelector('.lc-sync-dot');
+    if (dotEl) dotEl.textContent = dot.length > 2 ? '99+' : dot;
+    els.btnSync.title = label + (syncMode === 'error' && syncMsg ? '\n' + syncMsg : '') + '\nクリックで PC間の同期と iPhone からの取込';
   }
 
   function propUrl(pageId, key) { return CTX + '/rest/api/content/' + encodeURIComponent(pageId) + '/property' + (key ? '/' + encodeURIComponent(key) : ''); }
@@ -2065,7 +2068,16 @@
       '.lc-thumb-none.is-selected { color:var(--lc-accent-ink); background:var(--lc-accent-soft); }',
       '.lc-dup-note { margin-top:6px; font-size:12px; color:#A66300; background:#FFF8EE; border:1px solid #F0D3A8; border-radius:8px; padding:4px 8px; }',
       '.lc-add-msg { font-size:14px; line-height:1.7; } .lc-add-msg.is-error { color:var(--lc-danger); } .lc-add-sub { font-size:12px; color:var(--lc-muted); }',
-      '.lc-btn.lc-btn-icon { padding-left:9px; padding-right:9px; }',
+      '.lc-btn.lc-btn-icon { position:relative; width:36px; padding:0; justify-content:center; }',
+      '.lc-btn.lc-btn-icon svg { width:16px; height:16px; }',
+      '.lc-sr-only { position:absolute; width:1px; height:1px; overflow:hidden; clip:rect(0 0 0 0); white-space:nowrap; }',
+      '.lc-sync-dot { position:absolute; top:-5px; right:-5px; min-width:16px; height:16px; padding:0 4px; border-radius:8px; font:700 10px/16px system-ui, sans-serif; font-style:normal; color:#fff; text-align:center; display:none; box-shadow:0 0 0 2px var(--lc-canvas); }',
+      '.lc-btn-sync.is-ok .lc-sync-dot { display:block; top:4px; right:4px; min-width:7px; width:7px; height:7px; padding:0; background:#1F8A5A; }',
+      '.lc-btn-sync.is-warn .lc-sync-dot:not(:empty) { display:block; background:#C27400; }',
+      '.lc-btn-sync.is-error .lc-sync-dot { display:block; background:var(--lc-danger); }',
+      '.lc-btn-sync.is-busy svg { animation:lc-spin 1s linear infinite; color:var(--lc-accent); }',
+      '@keyframes lc-spin { to { transform:rotate(360deg); } }',
+      '@media (prefers-reduced-motion: reduce) { .lc-btn-sync.is-busy svg { animation:none; } }',
       '.lc-audit-list { display:grid; gap:4px; max-height:46vh; overflow:auto; border:1px solid var(--lc-line); border-radius:12px; padding:6px; }',
       '.lc-audit-row { display:grid; grid-template-columns:18px 1fr; gap:8px; align-items:start; padding:6px 8px; border-radius:8px; font-size:12.5px; cursor:pointer; }',
       '.lc-audit-row:hover { background:var(--lc-canvas); } .lc-audit-row input { margin-top:3px; } .lc-audit-dup { color:#A66300; }',
@@ -2073,7 +2085,8 @@
       '.lc-set-grid { display:grid; grid-template-columns:1fr 1fr 90px; gap:8px; }',
       '.lc-set-grid input { margin-top:4px; }',
       '@media (max-width:520px) { .lc-set-grid { grid-template-columns:1fr; } }',
-      '.lc-btn.lc-btn-sync.is-warn, .lc-btn.lc-btn-sync.is-warn:hover { color:#A66300; border-color:#F0D3A8; background:#FFF8EE; }',
+      '.lc-btn.lc-btn-sync.is-warn, .lc-btn.lc-btn-sync.is-warn:hover { border-color:#F0D3A8; background:#FFF8EE; } .lc-btn.lc-btn-sync.is-warn svg { color:#A66300; }',
+      '.lc-btn.lc-btn-sync.is-error, .lc-btn.lc-btn-sync.is-error:hover { border-color:#F3C1BB; background:#FDEDEB; } .lc-btn.lc-btn-sync.is-error svg { color:var(--lc-danger); }',
       '.lc-sync-table { display:grid; gap:2px; border:1px solid var(--lc-line); border-radius:12px; padding:8px 12px; font-size:12.5px; }',
       '.lc-sync-row { display:flex; justify-content:space-between; gap:12px; padding:3px 0; }',
       '.lc-sync-row span { color:var(--lc-muted); } .lc-sync-row b { font-weight:700; color:var(--lc-ink); text-align:right; }',
