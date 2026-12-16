@@ -1,5 +1,5 @@
 /*!
- * リンク集 for Confluence (Server / Data Center) — 本体 v4.2.2
+ * リンク集 for Confluence (Server / Data Center) — 本体 v4.2.3
  *
  * 使い方: このファイルをConfluenceのページに添付し、link-collector.embed.html の内容を
  *         本体ページの HTML マクロに貼る。設定は埋め込みHTML側に書くので、このファイルは編集不要。
@@ -30,7 +30,7 @@
     '要確認'
   ];
 
-  var VERSION = '4.2.2';
+  var VERSION = '4.2.3';
   // 設定は埋め込みHTML側の window.LINK_COLLECTOR_CONFIG に書く(このファイルは全ページ共通・編集不要)
   var CONFIG = {
     OWNER_USERNAME: '',                  // 自分のConfluenceユーザー名(一致する人だけ編集UIを表示)
@@ -712,7 +712,7 @@
   // ?lc_add=1 で開いたとき(ブックマークレット)は、一覧を出さずに追加フォームだけを全面に表示する
   var ADD_MODE = new URLSearchParams(location.search).get('lc_add') === '1';
 
-  // ブラウザのタブのアイコン: 一覧はインディゴ地に白いしおり、追加画面は白い「+」。
+  // ブラウザのタブのアイコン: 一覧は緑地に白いしおり、追加画面は白い「+」。
   // Confluence のアイコンの代わりに出すので、タブが並んでもリンク集のページだと分かる
   function setTabIcon(kind) {
     if (CONFIG.FAVICON === false) return;
@@ -723,7 +723,7 @@
       g.beginPath();
       g.moveTo(r, 0); g.arcTo(64, 0, 64, 64, r); g.arcTo(64, 64, 0, 64, r); g.arcTo(0, 64, 0, 0, r); g.arcTo(0, 0, 64, 0, r); g.closePath();
       var grad = g.createLinearGradient(0, 0, 64, 64);
-      grad.addColorStop(0, '#6E6EE6'); grad.addColorStop(1, '#4744C2');
+      grad.addColorStop(0, '#3CC783'); grad.addColorStop(1, '#17844F');
       g.fillStyle = grad; g.fill();
       g.fillStyle = '#FFFFFF'; g.strokeStyle = '#FFFFFF'; g.lineJoin = 'round'; g.lineCap = 'round';
       if (kind === 'add') {
@@ -734,7 +734,7 @@
         g.lineWidth = 4;
         g.beginPath(); g.moveTo(20, 13); g.lineTo(44, 13); g.lineTo(44, 52); g.lineTo(32, 42); g.lineTo(20, 52); g.closePath();
         g.fill(); g.stroke();
-        g.fillStyle = '#5B5BD6';
+        g.fillStyle = '#1F9A5E';
         g.fillRect(25, 21, 14, 3.5); g.fillRect(25, 28, 9, 3.5);
       }
       var href = c.toDataURL('image/png');
